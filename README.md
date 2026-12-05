@@ -59,29 +59,34 @@ py -3.11 -m venv .venv
 
 ## 조작 방법
 
-| 손동작 | 출력 | 로봇 동작 |
-|---|---|---|
-| 주먹 쥐기 | 이벤트 `GRIP` | 공깃돌을 집고 투하 높이로 이동 |
-| 주먹에서 보자기로 펴기 | 이벤트 `UNGRIP` | 그리퍼를 열어 투하 |
-| 주먹 쥔 채 좌우 이동 | `move` = `LEFT` / `RIGHT` / `STOP` | 좌우 이동 |
-| 주먹 쥔 채 위아래 이동 | `lift` = `UP` / `DOWN` / `STOP` | 높이 조절 |
+손이 처음 보이면 이동은 **잠겨 있습니다.** 갑자기 로봇이 움직이지 않도록, 손을 가만히 두어 잠금을 풀어야 합니다.
 
+1. **잠금 해제:** 주먹 또는 보자기 모양으로 1초 동안 손을 가만히 둡니다. 그 위치가 기준점이 됩니다.
+2. **이동:** 기준점에서 상하좌우로 손을 옮깁니다. 주먹과 보자기 모두 이동할 수 있습니다.
+3. **집기 / 놓기:** 잠금이 풀린 상태에서 손 모양을 바꿉니다. 다시 잠기므로 1부터 반복합니다.
+
+| 손동작 (잠금 해제 상태) | 출력 | 로봇 동작 |
+|---|---|---|
+| 좌우 이동 | `move` = `LEFT` / `RIGHT` / `STOP` | 좌우 이동 |
+| 위아래 이동 | `lift` = `UP` / `DOWN` / `STOP` | 높이 조절 |
+| 보자기에서 주먹으로 | 이벤트 `GRIP` | 공깃돌 집기 |
+| 주먹에서 보자기로 | 이벤트 `UNGRIP` | 그리퍼를 열어 투하 |
+
+- 잠겨 있을 때 손 모양을 바꾸면 이벤트가 발생하지 않습니다.
+- 손을 놓치면 바로 잠깁니다. 손 모양이 애매한 상태가 1초 이상 이어져도 잠깁니다.
 - 좌우는 카메라를 보는 사람 기준이며, 화면은 거울 모드입니다.
-- 이동의 기준점은 주먹이 확정된 순간의 손 위치입니다. 위아래로 움직일 공간이 있도록 화면 가운데 근처에서 주먹을 쥡니다.
-- 손을 0.5초 이상 놓쳤다가 다시 주먹이 인식되면 그 위치가 새 기준점이 됩니다.
+- 위아래로 움직일 공간이 있도록 화면 가운데 근처에서 잠금을 풉니다.
 - 좌우와 위아래는 동시에 움직이지 않습니다. 대각선으로 움직이면 더 많이 벗어난 방향 하나만 적용됩니다.
-- 같은 손 모양이 4프레임 연속으로 인식되어야 확정됩니다.
-- 손이 화면에서 사라지면 `move`와 `lift`가 즉시 `STOP`이 됩니다.
+- 화면 오른쪽 위 칸에서 `잠금` → `준비 %` → `이동 가능` 순서를 확인할 수 있습니다.
 
 실행하면 터미널에 다음과 같은 형식으로 출력됩니다.
 
 ```text
+LOCKED  gesture=OPEN   move=STOP   lift=STOP  offset=+0.00  offset_y=+0.00
+ACTIVE  gesture=OPEN   move=STOP   lift=STOP  offset=+0.00  offset_y=+0.00
+ACTIVE  gesture=OPEN   move=RIGHT  lift=STOP  offset=+0.35  offset_y=+0.02
   [EVENT] GRIP
-gesture=FIST   move=STOP   lift=STOP  offset=+0.00  offset_y=+0.00
-gesture=FIST   move=RIGHT  lift=STOP  offset=+0.35  offset_y=+0.02
-gesture=FIST   move=STOP   lift=UP    offset=+0.03  offset_y=+0.40
-  [EVENT] UNGRIP
-gesture=OPEN   move=STOP   lift=STOP  offset=+0.00  offset_y=+0.00
+LOCKED  gesture=FIST   move=STOP   lift=STOP  offset=+0.00  offset_y=+0.00
 ```
 
 ## 로봇 제어 코드에서 사용하기
@@ -101,18 +106,21 @@ try:
 
         state = gi.get_state()               # 현재 상태 (GestureState)
         if state.move == "LEFT":
-            ...                              # 왼쪽으로 이동
+            ...                              # 왼쪽으로 이동 (속도는 state.speed 활용)
         elif state.move == "RIGHT":
             ...                              # 오른쪽으로 이동
         elif state.lift == "UP":
             ...                              # 위로 이동
         elif state.lift == "DOWN":
             ...                              # 아래로 이동
+        else:
+            ...                              # 정지 (잠금 상태 포함)
 finally:
     gi.stop()
 ```
 
-- 이동 방향은 `move` / `lift`로 판단합니다. `offset` / `offset_y`는 속도 조절용이며, `STOP`인 방향에도 값이 들어 있습니다.
+- 이동 방향은 `move` / `lift`, 속도는 `speed`(0~1)로 판단합니다. `speed`는 데드존 경계에서 0이며 천천히 올라갑니다.
+- 로봇 코드는 `state.timestamp`가 오래되면(예: 0.5초) 정지하도록 만듭니다.
 - 실물 로봇을 연결할 때는 로봇 제어 코드에서 이동 범위(특히 높이 하한)와 속도를 제한해야 합니다.
 - 로봇이 동작하는 동안 쌓인 이벤트는 `gi.clear_events()`로 비울 수 있습니다.
 - 영상을 직접 만든 UI에 넣으려면 `show_window=False`로 두고 `gi.get_frame()`을 사용합니다.
@@ -130,7 +138,10 @@ finally:
 | 오인식이 잦음 | `STABLE_FRAMES` 늘리기 |
 | 좌우 이동이 너무 예민함 | `DEADZONE` 키우기 (기본 0.08) |
 | 위아래 이동이 너무 예민함 | `DEADZONE_Y` 키우기 (기본 0.10) |
-| 화면 가운데를 이동 기준으로 쓰고 싶음 | `MOVE_REFERENCE = "center"` |
+| 잠금 해제를 기다리기 답답함 | `ARM_HOLD_S` 줄이기 (기본 1.0초) |
+| 가만히 있는데도 잠금이 안 풀림 | `ARM_STILL_X` / `ARM_STILL_Y` 키우기 |
+| 속도가 너무 빨리 올라감 | `SPEED_RAMP_S` 키우기 (기본 0.8초) |
+| 화면 가운데를 이동 기준으로 쓰고 싶음 | `MOVE_REFERENCE = "center"` (가운데에서만 잠금 해제) |
 
 ## 문제 해결
 
