@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ── YoogBot_Project ──
+# MediaPipe 손 인식 모델 (gesture_input.py 첫 실행 시 자동 다운로드)
+models/*.task
+models/*.part
