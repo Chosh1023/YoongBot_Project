@@ -9,29 +9,31 @@
                             창에서 q 또는 ESC : 종료
   필요 패키지            :  pip install mediapipe opencv-python numpy pillow   (mediapipe 0.10.x 이상, Tasks API 사용)
                             (pillow 는 화면 한글 표시용, 없으면 영문으로 표시)
-  화면                   :  상단 상태 바 [손 인식 / 판정 진행] [주먹·GRIP] [보자기·UNGRIP] [상하좌우 이동]
+  화면                   :  상단 상태 바 [손 인식 / 판정 진행] [주먹·GRIP] [보자기·UNGRIP] [잠금 / 준비 / 이동]
                             현재 상태 칸에 색이 들어오고, 이벤트가 발생하면 1초간 흰 테두리 표시
   모델 파일              :  models/hand_landmarker.task  (없으면 처음 실행할 때 자동으로 다운로드)
 
-  ── 제스처 → 출력값 ──────────────────────────────────────────────
-    주먹 쥠 (FIST)           이벤트 "GRIP"   : 공깃돌 집고 투하 높이로 이동
-    보자기 (OPEN)            이벤트 "UNGRIP" : 그리퍼 열기 (공깃돌 투하)
-    주먹 쥔 채 좌/우 이동     state.move = "LEFT" / "RIGHT" / "STOP"
-    주먹 쥔 채 위/아래 이동   state.lift = "UP"   / "DOWN"  / "STOP"
+  ── 조작 순서 ──────────────────────────────────────────────────
+    1. 잠금     손이 처음 보이면 항상 잠겨 있다. 로봇은 정지.
+    2. 해제     주먹 또는 보자기로 ARM_HOLD_S(1초) 동안 손을 가만히 두면 풀리고, 그 위치가 기준점이 된다.
+    3. 이동     기준점에서 벗어난 방향으로 이동 (주먹, 보자기 둘 다 가능)
+                  좌/우   state.move = "LEFT" / "RIGHT" / "STOP"
+                  위/아래 state.lift = "UP"   / "DOWN"  / "STOP"
+    4. 그리퍼   잠금이 풀린 상태에서 손 모양을 바꾸면 이벤트가 발생하고 다시 잠긴다.
+                  보자기 → 주먹 : "GRIP"   (공깃돌 집기)
+                  주먹 → 보자기 : "UNGRIP" (그리퍼 열기)
 
-    * 이벤트는 제스처가 '바뀌는 순간' 한 번만 발생한다.
-        - GRIP   : 주먹이 확정되는 순간 (처음 보이는 손이 주먹이어도 발생)
-        - UNGRIP : 주먹 → 보자기 로 바뀌는 순간
-      손이 잠깐 화면에서 사라졌다가 같은 제스처로 돌아오면 이벤트가 다시 나오지 않는다.
+    * 잠겨 있을 때 손 모양을 바꾸면 이벤트가 없다. 처음 보이는 손이 주먹이어도 GRIP 은 나오지 않는다.
+    * 다시 잠기는 경우 : 손을 한 프레임이라도 놓침, 확정 제스처가 바뀜,
+      애매한 손 모양이 UNKNOWN_LOCK_S(1초) 이상 지속, 카메라 영상을 읽지 못함.
+      잠깐 애매하거나 모양이 바뀌는 중에는 잠그지 않고 그동안만 정지한다.
     * 좌/우는 카메라를 보고 있는 사람 기준이다. (화면은 거울 모드)
       로봇 좌표계의 어느 방향(+y / -y 등)으로 보낼지는 로봇 제어 쪽에서 정한다.
-    * 기준점은 주먹이 확정되는 순간의 손 위치다. (MOVE_REFERENCE = "center" 로 바꾸면 화면 중앙 기준)
-      손을 LOST_TIMEOUT_S 이상 놓쳤다가 다시 주먹이 확정되면 그 위치로 기준점을 새로 잡는다.
-      좌/우는 화면 폭의 DEADZONE(8%), 위/아래는 화면 높이의 DEADZONE_Y(10%) 이상 벗어나면 이동,
-      안쪽으로 돌아오면 STOP.
+    * MOVE_REFERENCE = "center" 로 바꾸면 화면 중앙이 기준점이 되고, 중앙에서만 잠금이 풀린다.
+    * 좌/우는 화면 폭의 DEADZONE(8%), 위/아래는 화면 높이의 DEADZONE_Y(10%) 이상 벗어나면 이동.
     * move 와 lift 는 동시에 켜지지 않는다. 대각선이면 더 많이 벗어난 축 하나만 이동한다.
-      방향은 move / lift 로 판단할 것. (offset / offset_y 는 STOP 인 축에도 값이 들어 있다)
-    * 손이 안 보이면 move 와 lift 는 즉시 STOP. LOST_TIMEOUT_S 이상 안 보이면 gesture 는 NONE.
+    * 속도에는 state.speed (0~1) 를 쓴다. 데드존 경계에서 0 이고, SPEED_RAMP_S 보다 빠르게 올라가지 않는다.
+      offset / offset_y 는 제한이 없는 원래 이동량이며 STOP 인 축에도 값이 들어 있다.
 
   ── 로봇 제어 쪽에서 쓰는 법 ──────────────────────────────────────
     from gesture_input import GestureInput
@@ -48,13 +50,15 @@
 
             st = gi.get_state()               # 매 프레임 갱신되는 현재 상태 (GestureState)
             if st.move == "LEFT":
-                ...                           # 왼쪽으로 조금 이동 (속도는 abs(st.offset) 활용 가능)
+                ...                           # 왼쪽으로 조금 이동 (속도는 st.speed 활용)
             elif st.move == "RIGHT":
                 ...
             elif st.lift == "UP":
-                ...                           # 위로 조금 이동 (속도는 abs(st.offset_y) 활용 가능)
+                ...                           # 위로 조금 이동
             elif st.lift == "DOWN":
                 ...                           # 아래로 조금 이동 (로봇 쪽에서 높이 하한을 반드시 제한)
+            else:
+                ...                           # 정지 (잠금 상태도 여기)
     finally:
         gi.stop()
 
@@ -98,8 +102,16 @@ EXTENDED_RATIO = 1.15          # 이보다 크면 그 손가락은 '펴짐'
 STABLE_FRAMES = 4              # 같은 제스처가 연속 몇 프레임 나와야 확정할지 (오인식 방지)
 LOST_TIMEOUT_S = 0.5           # 손이 이 시간(초) 이상 안 보이면 gesture = NONE
 
+# ── 이동 잠금 해제 (주먹 / 보자기로 손을 가만히 두면 이동 가능) ──
+ARM_HOLD_S = 1.0               # 이 시간(초) 동안 가만히 두면 잠금 해제
+ARM_STILL_X = 0.04             # '가만히' 로 보는 좌우 흔들림 한계 (화면 폭 대비)
+ARM_STILL_Y = 0.05             # '가만히' 로 보는 상하 흔들림 한계 (화면 높이 대비)
+UNKNOWN_LOCK_S = 1.0           # 애매한 손 모양이 이 시간(초) 이상 이어지면 다시 잠금
+SPEED_RAMP_S = 0.8             # speed 가 0 에서 1 까지 올라가는 데 걸리는 최소 시간(초)
+MAX_RAMP_DT = 0.1              # 프레임이 밀려도 한 번에 올리는 시간은 이 값까지
+
 # ── 좌/우 이동 판정 (값은 화면 폭 대비 비율) ─────────────────
-MOVE_REFERENCE = "anchor"      # "anchor": 주먹 쥔 위치 기준 / "center": 화면 중앙 기준
+MOVE_REFERENCE = "anchor"      # "anchor": 잠금이 풀린 위치 기준 / "center": 화면 중앙 기준 (중앙에서만 잠금 해제)
 DEADZONE = 0.08                # 기준점에서 이만큼 벗어나면 LEFT / RIGHT
 DEADZONE_RELEASE = 0.05        # 이 안으로 돌아오면 STOP (경계에서 떨리지 않게 하는 히스테리시스)
 MAX_OFFSET = 0.30              # offset 이 ±1.0 이 되는 이동 거리
@@ -131,15 +143,18 @@ class GestureState:
     """로봇 제어 쪽에 넘겨주는 현재 상태 (읽기 전용 스냅샷)"""
     hand: bool = False             # 이번 프레임에 손이 보이는지
     gesture: str = "NONE"          # 확정된 제스처 : "NONE" / "OPEN" / "FIST"
-    move: str = "STOP"             # 좌우 명령   : "STOP" / "LEFT" / "RIGHT"  (FIST 일 때만 LEFT/RIGHT)
-    offset: float = 0.0            # 기준점 대비 좌우 이동량 -1.0 ~ +1.0 (오른쪽 +), FIST 가 아니면 0
+    move: str = "STOP"             # 좌우 명령   : "STOP" / "LEFT" / "RIGHT"  (잠금이 풀렸을 때만 LEFT/RIGHT)
+    offset: float = 0.0            # 기준점 대비 좌우 이동량 -1.0 ~ +1.0 (오른쪽 +), 이동할 수 없는 상태면 0
     hand_x: float | None = None    # 손바닥 중심의 화면 x 좌표 0.0(왼쪽) ~ 1.0(오른쪽), 손이 없으면 None
     event: str | None = None       # 이번 프레임에 발생한 이벤트 : "GRIP" / "UNGRIP" / None
     fps: float = 0.0
     timestamp: float = 0.0         # time.monotonic() 기준
-    lift: str = "STOP"             # 상하 명령   : "STOP" / "UP" / "DOWN"  (FIST 일 때만 UP/DOWN)
-    offset_y: float = 0.0          # 기준점 대비 상하 이동량 -1.0 ~ +1.0 (위 +), FIST 가 아니면 0
+    lift: str = "STOP"             # 상하 명령   : "STOP" / "UP" / "DOWN"  (잠금이 풀렸을 때만 UP/DOWN)
+    offset_y: float = 0.0          # 기준점 대비 상하 이동량 -1.0 ~ +1.0 (위 +), 이동할 수 없는 상태면 0
     hand_y: float | None = None    # 손바닥 중심의 화면 y 좌표 0.0(위) ~ 1.0(아래), 손이 없으면 None
+    armed: bool = False            # 이동 잠금이 풀렸는지
+    arm_progress: float = 0.0      # 잠금 해제 진행도 0.0 ~ 1.0
+    speed: float = 0.0             # 이동 속도 비율 0.0 ~ 1.0 (데드존 경계에서 0, 급히 올라가지 않음)
 
 
 def ensure_model(path=MODEL_PATH):
@@ -210,6 +225,17 @@ def decide_direction(dx, dy, prev_move, prev_lift):
     return move, lift
 
 
+def target_speed(dx, dy, move, lift):
+    """이동 중인 축에서 데드존 경계를 0, 최대 이동 거리를 1 로 본 속도 비율"""
+    if move != "STOP":
+        distance, start, full = abs(dx), DEADZONE, MAX_OFFSET
+    elif lift != "STOP":
+        distance, start, full = abs(dy), DEADZONE_Y, MAX_OFFSET_Y
+    else:
+        return 0.0
+    return float(np.clip((distance - start) / (full - start), 0.0, 1.0))
+
+
 class GestureTracker:
     """BGR 프레임을 한 장씩 넣으면 GestureState 를 돌려주는 핵심 로직 (카메라 / 스레드 없음)"""
 
@@ -235,18 +261,15 @@ class GestureTracker:
         self._fps = 0.0
 
         self._stable = "NONE"           # 확정된 제스처
-        self._last_definite = None      # NONE 을 뺀 마지막 확정 제스처 (이벤트 판단용)
         self._candidate = None
         self._candidate_count = 0
         self._last_seen = 0.0
+        self._unknown_since = None
         self._hand_x = None
         self._hand_y = None
-        self._move = "STOP"
-        self._lift = "STOP"
+        self.lock()                     # 잠금 / 이동 상태 초기화
 
         # 화면 표시용 정보
-        self.anchor_x = None
-        self.anchor_y = None
         self.landmarks = None
         self.raw_gesture = "NONE"
         self.ratios = []
@@ -255,6 +278,16 @@ class GestureTracker:
 
     def close(self):
         self.landmarker.close()
+
+    def lock(self):
+        """이동을 잠근다. 다시 움직이려면 손을 ARM_HOLD_S 동안 가만히 둬야 한다."""
+        self._armed = False
+        self._arm_origin = None
+        self._arm_since = 0.0
+        self._arm_progress = 0.0
+        self._move = self._lift = "STOP"
+        self._speed = 0.0
+        self.anchor_x = self.anchor_y = None
 
     @property
     def candidate(self):
@@ -270,8 +303,10 @@ class GestureTracker:
         ts_ms = max(int(now * 1000), self._last_ts_ms + 1)   # VIDEO 모드는 타임스탬프가 계속 증가해야 함
         self._last_ts_ms = ts_ms
 
+        dt = 0.0
         if self._last_time is not None and now > self._last_time:
-            inst = 1.0 / (now - self._last_time)
+            dt = now - self._last_time
+            inst = 1.0 / dt
             self._fps = inst if self._fps == 0 else 0.9 * self._fps + 0.1 * inst
         self._last_time = now
 
@@ -279,6 +314,7 @@ class GestureTracker:
         result = self.landmarker.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts_ms)
 
         event = None
+        shape_ok = False                # 지금 보이는 손 모양이 확정된 주먹 / 보자기와 같은지
         hand = bool(result.hand_landmarks)
         if hand:
             lm = result.hand_landmarks[0]
@@ -292,27 +328,36 @@ class GestureTracker:
             self._hand_x = hx if self._hand_x is None else SMOOTHING * hx + (1 - SMOOTHING) * self._hand_x
             self._hand_y = hy if self._hand_y is None else SMOOTHING * hy + (1 - SMOOTHING) * self._hand_y
             event = self._update_gesture(self.raw_gesture)
+            shape_ok = self.raw_gesture == self._stable
+            self._check_unknown(now)
+            if not self._armed:
+                self._update_arming(shape_ok, now)
         else:
             self.landmarks = None
             self.raw_gesture = "NONE"
             self.ratios = []
             self._candidate = None
             self._candidate_count = 0
+            self._unknown_since = None
+            self._hand_x = self._hand_y = None
+            self.lock()                              # 손을 한 프레임이라도 놓치면 바로 잠금
             if self._stable != "NONE" and now - self._last_seen > LOST_TIMEOUT_S:
                 self._stable = "NONE"
-                self._hand_x = None
-                self._hand_y = None
 
         move = lift = "STOP"
-        offset = offset_y = 0.0
-        if hand and self._stable == "FIST" and self._hand_x is not None:
+        offset = offset_y = speed = 0.0
+        if self._armed and shape_ok:
             ref_x, ref_y = self.reference_point()
             dx = self._hand_x - ref_x
             dy = ref_y - self._hand_y                # 화면 y 는 아래로 갈수록 커지므로 뒤집어서 위가 +
             move, lift = decide_direction(dx, dy, self._move, self._lift)
             offset = float(np.clip(dx / MAX_OFFSET, -1.0, 1.0))
             offset_y = float(np.clip(dy / MAX_OFFSET_Y, -1.0, 1.0))
-        self._move, self._lift = move, lift
+            if (move, lift) != (self._move, self._lift):
+                self._speed = 0.0                    # 방향이 바뀌면 속도는 0 부터 다시
+            # 올라갈 때만 속도 변화를 제한하고, 줄거나 멈출 때는 바로 따른다
+            speed = min(target_speed(dx, dy, move, lift), self._speed + min(dt, MAX_RAMP_DT) / SPEED_RAMP_S)
+        self._move, self._lift, self._speed = move, lift, speed
 
         if event:
             self.last_event = event
@@ -330,16 +375,47 @@ class GestureTracker:
             lift=lift,
             offset_y=offset_y,
             hand_y=self._hand_y if hand else None,
+            armed=self._armed,
+            arm_progress=self._arm_progress,
+            speed=speed,
         )
 
     def reference_point(self):
-        """이동량을 재는 기준점 (x, y). MOVE_REFERENCE 설정에 따라 주먹 쥔 위치 또는 화면 중앙"""
+        """이동량을 재는 기준점 (x, y). MOVE_REFERENCE 설정에 따라 잠금이 풀린 위치 또는 화면 중앙"""
         if MOVE_REFERENCE == "anchor" and self.anchor_x is not None:
             return self.anchor_x, self.anchor_y
         return 0.5, 0.5
 
+    def _check_unknown(self, now):
+        """애매한 손 모양이 오래 이어지면 잠근다. (잠깐이면 그동안만 정지)"""
+        if self.raw_gesture != "UNKNOWN":
+            self._unknown_since = None
+        elif self._unknown_since is None:
+            self._unknown_since = now
+        elif now - self._unknown_since >= UNKNOWN_LOCK_S:
+            self.lock()
+
+    def _update_arming(self, shape_ok, now):
+        """주먹 / 보자기 모양으로 손을 ARM_HOLD_S 동안 가만히 두면 잠금을 풀고 그 위치를 기준점으로 잡는다."""
+        x, y = self._hand_x, self._hand_y
+        in_place = MOVE_REFERENCE != "center" or (abs(x - 0.5) <= DEADZONE and abs(y - 0.5) <= DEADZONE_Y)
+        if not (shape_ok and in_place):
+            self._arm_origin = None
+            self._arm_progress = 0.0
+            return
+        if (self._arm_origin is None or abs(x - self._arm_origin[0]) > ARM_STILL_X
+                or abs(y - self._arm_origin[1]) > ARM_STILL_Y):
+            self._arm_origin = (x, y)                # 처음이거나 움직였으면 시간을 다시 잰다
+            self._arm_since = now
+        self._arm_progress = min((now - self._arm_since) / ARM_HOLD_S, 1.0)
+        if self._arm_progress >= 1.0 - 1e-6:
+            self._armed = True
+            self._arm_progress = 1.0
+            self.anchor_x, self.anchor_y = x, y
+
     def _update_gesture(self, raw):
-        """원시 판정값을 STABLE_FRAMES 만큼 확인한 뒤 확정하고, 바뀌는 순간 이벤트를 돌려준다."""
+        """원시 판정값을 STABLE_FRAMES 만큼 확인한 뒤 확정한다.
+        제스처가 바뀌면 이동을 잠그고, 잠금이 풀린 상태에서 바뀐 경우에만 이벤트를 돌려준다."""
         if raw == "UNKNOWN":                 # 애매한 손 모양은 무시 (이전 확정값 유지)
             return None
         if raw == self._stable:
@@ -355,21 +431,14 @@ class GestureTracker:
         if self._candidate_count < STABLE_FRAMES:
             return None
 
+        was_armed = self._armed              # 풀려 있었다면 직전 제스처는 raw 의 반대 모양
         self._stable = raw
         self._candidate = None
         self._candidate_count = 0
-        prev = self._last_definite
-        self._last_definite = raw
-
-        if raw == "FIST":
-            # 주먹이 새로 확정될 때마다 기준점을 다시 잡는다. 손을 놓쳤다가 다른 위치에서 주먹으로
-            # 돌아온 경우(GRIP 이벤트 없음)에도 예전 기준점 때문에 로봇이 갑자기 움직이지 않게 한다.
-            self.anchor_x, self.anchor_y = self._hand_x, self._hand_y
-            self._move = self._lift = "STOP"
-            return "GRIP" if prev != "FIST" else None
-        if raw == "OPEN" and prev == "FIST":
-            return "UNGRIP"
-        return None
+        self.lock()
+        if not was_armed:
+            return None
+        return "GRIP" if raw == "FIST" else "UNGRIP"
 
 
 def _shade(frame, x1, y1, x2, y2, color, alpha):
@@ -443,6 +512,7 @@ def _render_texts(frame, items):
 
 BAR_H = 66                                   # 상단 상태 바 높이 (px)
 MOVE_COLOR = (0, 165, 255)
+READY_COLOR = (170, 120, 30)                 # 잠금이 풀렸고 정지 중
 GESTURE_KO = {"FIST": "주먹", "OPEN": "보자기", "UNKNOWN": "애매함", "NONE": "없음"}
 
 
@@ -496,15 +566,25 @@ def draw_status_bar(frame, tracker, state, items):
     _draw_chip(frame, items, 2 * cell + 4, 3 * cell - 4, _t("보자기", "OPEN"), _t("UNGRIP · 놓기", "UNGRIP"),
                state.gesture == "OPEN", GESTURE_COLORS["OPEN"], flash == "UNGRIP")
 
-    # ④ 상하좌우 이동 (주먹일 때만)
-    if state.gesture == "FIST":
+    # ④ 상하좌우 이동 : 잠금 → 준비(진행 막대) → 이동 가능 / 이동 중
+    x1, x2 = 3 * cell + 4, w - 4
+    if state.armed:
         direction = state.move if state.move != "STOP" else state.lift
         title = {"LEFT": _t("◀ 왼쪽", "< LEFT"), "RIGHT": _t("오른쪽 ▶", "RIGHT >"),
-                 "UP": _t("▲ 위", "^ UP"), "DOWN": _t("▼ 아래", "v DOWN")}.get(direction, _t("정지", "STOP"))
-        sub = f"x {state.offset:+.2f}  y {state.offset_y:+.2f}"
+                 "UP": _t("▲ 위", "^ UP"), "DOWN": _t("▼ 아래", "v DOWN")}.get(direction, _t("이동 가능", "READY"))
+        sub = _t(f"속도 {state.speed:.2f}", f"speed {state.speed:.2f}")
+    elif state.arm_progress > 0:
+        title = _t(f"준비 {int(state.arm_progress * 100)}%", f"HOLD {int(state.arm_progress * 100)}%")
+        sub = _t("그대로 유지", "keep still")
     else:
-        title, sub = _t("상하좌우", "MOVE"), _t("주먹일 때만", "FIST only")
-    _draw_chip(frame, items, 3 * cell + 4, w - 4, title, sub, _is_moving(state), MOVE_COLOR, False)
+        title = _t("잠금", "LOCKED")
+        sub = _t("손을 가만히", "hold still") if state.hand else _t("손을 보여주세요", "show your hand")
+    _draw_chip(frame, items, x1, x2, title, sub, state.armed,
+               MOVE_COLOR if _is_moving(state) else READY_COLOR, False)
+    if not state.armed and state.arm_progress > 0:
+        cv2.rectangle(frame, (x1 + 6, BAR_H - 5), (x2 - 6, BAR_H - 2), (70, 70, 70), -1)
+        cv2.rectangle(frame, (x1 + 6, BAR_H - 5), (x1 + 6 + int((x2 - x1 - 12) * state.arm_progress), BAR_H - 2),
+                      MOVE_COLOR, -1)
 
 
 def _is_moving(state):
@@ -518,7 +598,8 @@ def draw_overlay(frame, tracker, state):
     items = []
 
     # 이동 가이드 : 기준선(세로 = 좌우, 가로 = 상하) + 데드존 + 기준점에서 현재 손 위치로의 화살표
-    if state.gesture == "FIST":
+    # ("center" 설정은 중앙에서만 잠금이 풀리므로 잠겨 있어도 가이드를 보여준다)
+    if state.armed or (MOVE_REFERENCE == "center" and state.hand):
         ref_x, ref_y = tracker.reference_point()
         ax, ay = int(ref_x * w), int(ref_y * h)
         dz, dz_y = int(DEADZONE * w), int(DEADZONE_Y * h)
@@ -677,6 +758,8 @@ class GestureInput:
             while not self._stop_flag.is_set():
                 ok, frame = self._cap.read()
                 if not ok or frame is None:
+                    self._tracker.lock()          # 영상이 끊긴 동안 이전 이동 명령이 남지 않게
+                    self._state = GestureState(timestamp=time.monotonic())
                     read_fail += 1
                     if read_fail > 50:
                         self.error = "카메라 프레임을 읽을 수 없습니다."
@@ -724,14 +807,15 @@ class GestureInput:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="손 제스처 입력 테스트 (주먹=GRIP, 보자기=UNGRIP, 주먹+상하좌우=LEFT/RIGHT/UP/DOWN)")
+        description="손 제스처 입력 테스트 (1초 정지=잠금 해제, 상하좌우=LEFT/RIGHT/UP/DOWN, 모양 전환=GRIP/UNGRIP)")
     parser.add_argument("--camera", type=int, default=CAMERA_INDEX, help="카메라 번호 (기본 0)")
     args = parser.parse_args()
 
     gi = GestureInput(camera_index=args.camera, show_window=True)
     gi.start()
     print("제스처 인식 시작 - 창에서 q / ESC 로 종료")
-    print("  주먹 → GRIP,  보자기 → UNGRIP,  주먹 쥔 채 좌/우 → LEFT / RIGHT,  위/아래 → UP / DOWN\n")
+    print(f"  주먹/보자기로 {ARM_HOLD_S:g}초 가만히 → 잠금 해제,  그 상태에서 상하좌우 이동")
+    print("  잠금 해제 상태에서 주먹으로 바꾸면 GRIP,  보자기로 바꾸면 UNGRIP\n")
 
     last = None
     try:
@@ -740,10 +824,10 @@ def main():
             if event:
                 print(f"  [EVENT] {event}")
             st = gi.get_state()
-            now = (st.gesture, st.move, st.lift)
+            now = (st.armed, st.gesture, st.move, st.lift)
             if now != last:
-                print(f"gesture={st.gesture:5s}  move={st.move:5s}  lift={st.lift:4s}  "
-                      f"offset={st.offset:+.2f}  offset_y={st.offset_y:+.2f}")
+                print(f"{'ACTIVE' if st.armed else 'LOCKED'}  gesture={st.gesture:5s}  move={st.move:5s}  "
+                      f"lift={st.lift:4s}  offset={st.offset:+.2f}  offset_y={st.offset_y:+.2f}")
                 last = now
     except KeyboardInterrupt:
         pass
