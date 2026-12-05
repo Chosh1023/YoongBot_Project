@@ -9,7 +9,7 @@
                             창에서 q 또는 ESC : 종료
   필요 패키지            :  pip install mediapipe opencv-python numpy pillow   (mediapipe 0.10.x 이상, Tasks API 사용)
                             (pillow 는 화면 한글 표시용, 없으면 영문으로 표시)
-  화면                   :  상단 상태 바 [손 인식 / 판정 진행] [주먹·GRIP] [보자기·UNGRIP] [좌우 이동]
+  화면                   :  상단 상태 바 [손 인식 / 판정 진행] [주먹·GRIP] [보자기·UNGRIP] [상하좌우 이동]
                             현재 상태 칸에 색이 들어오고, 이벤트가 발생하면 1초간 흰 테두리 표시
   모델 파일              :  models/hand_landmarker.task  (없으면 처음 실행할 때 자동으로 다운로드)
 
@@ -17,6 +17,7 @@
     주먹 쥠 (FIST)           이벤트 "GRIP"   : 공깃돌 집고 투하 높이로 이동
     보자기 (OPEN)            이벤트 "UNGRIP" : 그리퍼 열기 (공깃돌 투하)
     주먹 쥔 채 좌/우 이동     state.move = "LEFT" / "RIGHT" / "STOP"
+    주먹 쥔 채 위/아래 이동   state.lift = "UP"   / "DOWN"  / "STOP"
 
     * 이벤트는 제스처가 '바뀌는 순간' 한 번만 발생한다.
         - GRIP   : 주먹이 확정되는 순간 (처음 보이는 손이 주먹이어도 발생)
@@ -24,9 +25,13 @@
       손이 잠깐 화면에서 사라졌다가 같은 제스처로 돌아오면 이벤트가 다시 나오지 않는다.
     * 좌/우는 카메라를 보고 있는 사람 기준이다. (화면은 거울 모드)
       로봇 좌표계의 어느 방향(+y / -y 등)으로 보낼지는 로봇 제어 쪽에서 정한다.
-    * 좌/우 기준점은 주먹을 쥔 순간의 손 위치다. (MOVE_REFERENCE = "center" 로 바꾸면 화면 중앙 기준)
-      기준점에서 화면 폭의 DEADZONE(8%) 이상 벗어나면 LEFT/RIGHT, 안쪽으로 돌아오면 STOP.
-    * 손이 안 보이면 move 는 즉시 STOP. LOST_TIMEOUT_S 이상 안 보이면 gesture 는 NONE.
+    * 기준점은 주먹이 확정되는 순간의 손 위치다. (MOVE_REFERENCE = "center" 로 바꾸면 화면 중앙 기준)
+      손을 LOST_TIMEOUT_S 이상 놓쳤다가 다시 주먹이 확정되면 그 위치로 기준점을 새로 잡는다.
+      좌/우는 화면 폭의 DEADZONE(8%), 위/아래는 화면 높이의 DEADZONE_Y(10%) 이상 벗어나면 이동,
+      안쪽으로 돌아오면 STOP.
+    * move 와 lift 는 동시에 켜지지 않는다. 대각선이면 더 많이 벗어난 축 하나만 이동한다.
+      방향은 move / lift 로 판단할 것. (offset / offset_y 는 STOP 인 축에도 값이 들어 있다)
+    * 손이 안 보이면 move 와 lift 는 즉시 STOP. LOST_TIMEOUT_S 이상 안 보이면 gesture 는 NONE.
 
   ── 로봇 제어 쪽에서 쓰는 법 ──────────────────────────────────────
     from gesture_input import GestureInput
@@ -46,6 +51,10 @@
                 ...                           # 왼쪽으로 조금 이동 (속도는 abs(st.offset) 활용 가능)
             elif st.move == "RIGHT":
                 ...
+            elif st.lift == "UP":
+                ...                           # 위로 조금 이동 (속도는 abs(st.offset_y) 활용 가능)
+            elif st.lift == "DOWN":
+                ...                           # 아래로 조금 이동 (로봇 쪽에서 높이 하한을 반드시 제한)
     finally:
         gi.stop()
 
@@ -94,7 +103,13 @@ MOVE_REFERENCE = "anchor"      # "anchor": 주먹 쥔 위치 기준 / "center": 
 DEADZONE = 0.08                # 기준점에서 이만큼 벗어나면 LEFT / RIGHT
 DEADZONE_RELEASE = 0.05        # 이 안으로 돌아오면 STOP (경계에서 떨리지 않게 하는 히스테리시스)
 MAX_OFFSET = 0.30              # offset 이 ±1.0 이 되는 이동 거리
-SMOOTHING = 0.5                # 손 x 좌표 지수평활 계수 (0~1, 클수록 반응 빠르고 덜 부드러움)
+SMOOTHING = 0.5                # 손 좌표 지수평활 계수 (0~1, 클수록 반응 빠르고 덜 부드러움)
+
+# ── 위/아래 이동 판정 (값은 화면 높이 대비 비율) ──────────────
+DEADZONE_Y = 0.10              # 기준점에서 이만큼 벗어나면 UP / DOWN
+DEADZONE_Y_RELEASE = 0.065     # 이 안으로 돌아오면 STOP
+MAX_OFFSET_Y = 0.35            # offset_y 가 ±1.0 이 되는 이동 거리
+AXIS_STICKINESS = 1.2          # 대각선에서 이동 중인 축에 주는 가중치 (좌우 ↔ 상하 가 떨리지 않게)
 
 # ── MediaPipe 손 랜드마크 번호 ───────────────────────────
 WRIST = 0
@@ -122,6 +137,9 @@ class GestureState:
     event: str | None = None       # 이번 프레임에 발생한 이벤트 : "GRIP" / "UNGRIP" / None
     fps: float = 0.0
     timestamp: float = 0.0         # time.monotonic() 기준
+    lift: str = "STOP"             # 상하 명령   : "STOP" / "UP" / "DOWN"  (FIST 일 때만 UP/DOWN)
+    offset_y: float = 0.0          # 기준점 대비 상하 이동량 -1.0 ~ +1.0 (위 +), FIST 가 아니면 0
+    hand_y: float | None = None    # 손바닥 중심의 화면 y 좌표 0.0(위) ~ 1.0(아래), 손이 없으면 None
 
 
 def ensure_model(path=MODEL_PATH):
@@ -169,6 +187,29 @@ def decide_move(dx, prev_move):
     return "STOP"
 
 
+def decide_lift(dy, prev_lift):
+    """기준점과의 높이 차 dy (위가 +) 로 UP / DOWN / STOP 결정 (히스테리시스 적용)"""
+    if dy > DEADZONE_Y or (prev_lift == "UP" and dy > DEADZONE_Y_RELEASE):
+        return "UP"
+    if dy < -DEADZONE_Y or (prev_lift == "DOWN" and dy < -DEADZONE_Y_RELEASE):
+        return "DOWN"
+    return "STOP"
+
+
+def decide_direction(dx, dy, prev_move, prev_lift):
+    """(move, lift) 결정. 두 축이 모두 벗어나면 데드존 대비 더 많이 벗어난 축 하나만 남긴다."""
+    move = decide_move(dx, prev_move)
+    lift = decide_lift(dy, prev_lift)
+    if move != "STOP" and lift != "STOP":
+        score_x = abs(dx) / DEADZONE * (AXIS_STICKINESS if prev_move != "STOP" else 1.0)
+        score_y = abs(dy) / DEADZONE_Y * (AXIS_STICKINESS if prev_lift != "STOP" else 1.0)
+        if score_x >= score_y:
+            lift = "STOP"
+        else:
+            move = "STOP"
+    return move, lift
+
+
 class GestureTracker:
     """BGR 프레임을 한 장씩 넣으면 GestureState 를 돌려주는 핵심 로직 (카메라 / 스레드 없음)"""
 
@@ -199,10 +240,13 @@ class GestureTracker:
         self._candidate_count = 0
         self._last_seen = 0.0
         self._hand_x = None
+        self._hand_y = None
         self._move = "STOP"
+        self._lift = "STOP"
 
         # 화면 표시용 정보
         self.anchor_x = None
+        self.anchor_y = None
         self.landmarks = None
         self.raw_gesture = "NONE"
         self.ratios = []
@@ -244,7 +288,9 @@ class GestureTracker:
             self._last_seen = now
 
             hx = sum(lm[i].x for i in PALM_IDS) / len(PALM_IDS)
+            hy = sum(lm[i].y for i in PALM_IDS) / len(PALM_IDS)
             self._hand_x = hx if self._hand_x is None else SMOOTHING * hx + (1 - SMOOTHING) * self._hand_x
+            self._hand_y = hy if self._hand_y is None else SMOOTHING * hy + (1 - SMOOTHING) * self._hand_y
             event = self._update_gesture(self.raw_gesture)
         else:
             self.landmarks = None
@@ -255,14 +301,18 @@ class GestureTracker:
             if self._stable != "NONE" and now - self._last_seen > LOST_TIMEOUT_S:
                 self._stable = "NONE"
                 self._hand_x = None
+                self._hand_y = None
 
-        move, offset = "STOP", 0.0
+        move = lift = "STOP"
+        offset = offset_y = 0.0
         if hand and self._stable == "FIST" and self._hand_x is not None:
-            ref = self.anchor_x if (MOVE_REFERENCE == "anchor" and self.anchor_x is not None) else 0.5
-            dx = self._hand_x - ref
-            move = decide_move(dx, self._move)
+            ref_x, ref_y = self.reference_point()
+            dx = self._hand_x - ref_x
+            dy = ref_y - self._hand_y                # 화면 y 는 아래로 갈수록 커지므로 뒤집어서 위가 +
+            move, lift = decide_direction(dx, dy, self._move, self._lift)
             offset = float(np.clip(dx / MAX_OFFSET, -1.0, 1.0))
-        self._move = move
+            offset_y = float(np.clip(dy / MAX_OFFSET_Y, -1.0, 1.0))
+        self._move, self._lift = move, lift
 
         if event:
             self.last_event = event
@@ -277,7 +327,16 @@ class GestureTracker:
             event=event,
             fps=self._fps,
             timestamp=now,
+            lift=lift,
+            offset_y=offset_y,
+            hand_y=self._hand_y if hand else None,
         )
+
+    def reference_point(self):
+        """이동량을 재는 기준점 (x, y). MOVE_REFERENCE 설정에 따라 주먹 쥔 위치 또는 화면 중앙"""
+        if MOVE_REFERENCE == "anchor" and self.anchor_x is not None:
+            return self.anchor_x, self.anchor_y
+        return 0.5, 0.5
 
     def _update_gesture(self, raw):
         """원시 판정값을 STABLE_FRAMES 만큼 확인한 뒤 확정하고, 바뀌는 순간 이벤트를 돌려준다."""
@@ -302,10 +361,12 @@ class GestureTracker:
         prev = self._last_definite
         self._last_definite = raw
 
-        if raw == "FIST" and prev != "FIST":
-            self.anchor_x = self._hand_x
-            self._move = "STOP"
-            return "GRIP"
+        if raw == "FIST":
+            # 주먹이 새로 확정될 때마다 기준점을 다시 잡는다. 손을 놓쳤다가 다른 위치에서 주먹으로
+            # 돌아온 경우(GRIP 이벤트 없음)에도 예전 기준점 때문에 로봇이 갑자기 움직이지 않게 한다.
+            self.anchor_x, self.anchor_y = self._hand_x, self._hand_y
+            self._move = self._lift = "STOP"
+            return "GRIP" if prev != "FIST" else None
         if raw == "OPEN" and prev == "FIST":
             return "UNGRIP"
         return None
@@ -400,7 +461,7 @@ def _draw_chip(frame, items, x1, x2, title, sub, active, color, flash):
 
 
 def draw_status_bar(frame, tracker, state, items):
-    """화면 상단 상태 바 : [손 인식 / 판정 진행] [주먹·GRIP] [보자기·UNGRIP] [좌우 이동]"""
+    """화면 상단 상태 바 : [손 인식 / 판정 진행] [주먹·GRIP] [보자기·UNGRIP] [상하좌우 이동]"""
     w = frame.shape[1]
     _shade(frame, 0, 0, w, BAR_H, (20, 20, 20), 0.8)
     cell = w // 4
@@ -435,13 +496,19 @@ def draw_status_bar(frame, tracker, state, items):
     _draw_chip(frame, items, 2 * cell + 4, 3 * cell - 4, _t("보자기", "OPEN"), _t("UNGRIP · 놓기", "UNGRIP"),
                state.gesture == "OPEN", GESTURE_COLORS["OPEN"], flash == "UNGRIP")
 
-    # ④ 좌우 이동 (주먹일 때만)
+    # ④ 상하좌우 이동 (주먹일 때만)
     if state.gesture == "FIST":
-        title = {"LEFT": _t("◀ 왼쪽", "< LEFT"), "RIGHT": _t("오른쪽 ▶", "RIGHT >")}.get(state.move, _t("정지", "STOP"))
-        sub = f"offset {state.offset:+.2f}"
+        direction = state.move if state.move != "STOP" else state.lift
+        title = {"LEFT": _t("◀ 왼쪽", "< LEFT"), "RIGHT": _t("오른쪽 ▶", "RIGHT >"),
+                 "UP": _t("▲ 위", "^ UP"), "DOWN": _t("▼ 아래", "v DOWN")}.get(direction, _t("정지", "STOP"))
+        sub = f"x {state.offset:+.2f}  y {state.offset_y:+.2f}"
     else:
-        title, sub = _t("좌우 이동", "MOVE"), _t("주먹일 때만", "FIST only")
-    _draw_chip(frame, items, 3 * cell + 4, w - 4, title, sub, state.move != "STOP", MOVE_COLOR, False)
+        title, sub = _t("상하좌우", "MOVE"), _t("주먹일 때만", "FIST only")
+    _draw_chip(frame, items, 3 * cell + 4, w - 4, title, sub, _is_moving(state), MOVE_COLOR, False)
+
+
+def _is_moving(state):
+    return state.move != "STOP" or state.lift != "STOP"
 
 
 def draw_overlay(frame, tracker, state):
@@ -450,16 +517,20 @@ def draw_overlay(frame, tracker, state):
     color = GESTURE_COLORS.get(state.gesture, (160, 160, 160))
     items = []
 
-    # 좌우 이동 가이드 : 기준선 + 데드존 + 현재 손 위치 화살표
+    # 이동 가이드 : 기준선(세로 = 좌우, 가로 = 상하) + 데드존 + 기준점에서 현재 손 위치로의 화살표
     if state.gesture == "FIST":
-        ref = tracker.anchor_x if (MOVE_REFERENCE == "anchor" and tracker.anchor_x is not None) else 0.5
-        ax, dz = int(ref * w), int(DEADZONE * w)
+        ref_x, ref_y = tracker.reference_point()
+        ax, ay = int(ref_x * w), int(ref_y * h)
+        dz, dz_y = int(DEADZONE * w), int(DEADZONE_Y * h)
         _shade(frame, ax - dz, BAR_H, ax + dz, h, (0, 200, 200), 0.18)
+        _shade(frame, 0, max(BAR_H, ay - dz_y), w, ay + dz_y, (0, 200, 200), 0.18)
         cv2.line(frame, (ax, BAR_H), (ax, h), (0, 220, 220), 2)
-        if state.hand_x is not None:
-            hx, y = int(state.hand_x * w), BAR_H + 30
-            arrow_color = MOVE_COLOR if state.move != "STOP" else (200, 200, 200)
-            cv2.arrowedLine(frame, (ax, y), (hx, y), arrow_color, 4, tipLength=0.25)
+        if ay > BAR_H:
+            cv2.line(frame, (0, ay), (w, ay), (0, 220, 220), 2)
+        if state.hand_x is not None and state.hand_y is not None:
+            hand_pt = (int(state.hand_x * w), int(state.hand_y * h))
+            arrow_color = MOVE_COLOR if _is_moving(state) else (200, 200, 200)
+            cv2.arrowedLine(frame, (ax, ay), hand_pt, arrow_color, 4, tipLength=0.25)
 
     # 손 랜드마크
     if tracker.landmarks:
@@ -475,8 +546,9 @@ def draw_overlay(frame, tracker, state):
     # 하단 디버그 정보 (임계값 조정용)
     _shade(frame, 0, h - 48, 330, h, (0, 0, 0), 0.55)
     hand_x = f"{state.hand_x:.2f}" if state.hand_x is not None else "-"
+    hand_y = f"{state.hand_y:.2f}" if state.hand_y is not None else "-"
     ratio_text = " ".join(f"{r:.2f}" for r in tracker.ratios) if tracker.ratios else "-"
-    _add_text(items, f"fps {state.fps:4.1f}   hand_x {hand_x}", (8, h - 34), 13, (220, 220, 220))
+    _add_text(items, f"fps {state.fps:4.1f}   hand x {hand_x}  y {hand_y}", (8, h - 34), 13, (220, 220, 220))
     _add_text(items, f"r [{ratio_text}]  FIST<{FOLDED_RATIO} OPEN>{EXTENDED_RATIO}", (8, h - 14), 12, (170, 170, 170))
     _add_text(items, _t("q / ESC : 종료", "q / ESC : quit"), (w - 110, h - 14), 13, (200, 200, 200))
 
@@ -651,14 +723,15 @@ class GestureInput:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="손 제스처 입력 테스트 (주먹=GRIP, 보자기=UNGRIP, 주먹+좌우=LEFT/RIGHT)")
+    parser = argparse.ArgumentParser(
+        description="손 제스처 입력 테스트 (주먹=GRIP, 보자기=UNGRIP, 주먹+상하좌우=LEFT/RIGHT/UP/DOWN)")
     parser.add_argument("--camera", type=int, default=CAMERA_INDEX, help="카메라 번호 (기본 0)")
     args = parser.parse_args()
 
     gi = GestureInput(camera_index=args.camera, show_window=True)
     gi.start()
     print("제스처 인식 시작 - 창에서 q / ESC 로 종료")
-    print("  주먹 → GRIP,  보자기 → UNGRIP,  주먹 쥔 채 좌/우 → LEFT / RIGHT\n")
+    print("  주먹 → GRIP,  보자기 → UNGRIP,  주먹 쥔 채 좌/우 → LEFT / RIGHT,  위/아래 → UP / DOWN\n")
 
     last = None
     try:
@@ -667,9 +740,10 @@ def main():
             if event:
                 print(f"  [EVENT] {event}")
             st = gi.get_state()
-            now = (st.gesture, st.move)
+            now = (st.gesture, st.move, st.lift)
             if now != last:
-                print(f"gesture={st.gesture:5s}  move={st.move:5s}  offset={st.offset:+.2f}")
+                print(f"gesture={st.gesture:5s}  move={st.move:5s}  lift={st.lift:4s}  "
+                      f"offset={st.offset:+.2f}  offset_y={st.offset_y:+.2f}")
                 last = now
     except KeyboardInterrupt:
         pass
