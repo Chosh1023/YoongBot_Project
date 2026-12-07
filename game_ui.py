@@ -61,6 +61,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from bgm import GameSound
 from teleop import PERIOD_S as TELEOP_PERIOD_S, STALE_S, Teleop
 from turn_flow import TurnFlow
 
@@ -825,6 +826,8 @@ class GamePanel(QWidget):
         self.flow_timer = QTimer(self)
         self.flow_timer.setInterval(100)
         self.flow_timer.timeout.connect(self._flow_tick)
+        self.sound = GameSound(self)
+        self._sound_key = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
@@ -845,6 +848,12 @@ class GamePanel(QWidget):
         self.btn_admin = QPushButton("관리자 모드")
         self.btn_admin.setCheckable(True)
         self.btn_admin.clicked.connect(self.toggle_admin)
+        self.btn_sound = QPushButton("🔊 음악")
+        self.btn_sound.setCheckable(True)           # 눌림 = 음소거
+        self.btn_sound.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_sound.setEnabled(self.sound.available)
+        self.btn_sound.toggled.connect(self.toggle_sound)
+        head.addWidget(self.btn_sound)
         head.addWidget(self.btn_spectator)
         head.addWidget(self.btn_admin)
         root.addLayout(head)
@@ -966,6 +975,8 @@ class GamePanel(QWidget):
             QComboBox { background:white; border:1px solid #bfc4cb; border-radius:4px; padding:5px; font-size:13px; }
             QCheckBox { font-size:13px; }
         """)
+        if self.sound.error:
+            self.log(self.sound.error)
         self.log("게임 준비 완료")
         self.refresh()
         self.flow_timer.start()
@@ -1152,6 +1163,30 @@ class GamePanel(QWidget):
         for banner in [self.banner] + ([self.spectator.banner] if self.spectator else []):
             banner.render_state(self.game, long_text)
         self.update_overlay()
+        self._sync_sound()
+
+    # ---------- 배경음악 ----------
+    def _sync_sound(self):
+        """조종 중에는 단계별 배경음악, 게임이 끝나면 팡파르, 그 밖에는 조용히"""
+        if self.flow.phase == "play":
+            key = ("play", self.game.turn)
+        elif self.game.finished:
+            key = ("finish",)
+        else:
+            key = None
+        if key == self._sound_key:
+            return
+        self._sound_key = key
+        if key is None:
+            self.sound.stop()
+        elif key[0] == "play":
+            self.sound.play(self.game.stage)
+        else:
+            self.sound.finish()
+
+    def toggle_sound(self, muted):
+        self.sound.set_muted(muted)
+        self.btn_sound.setText("🔇 음악" if muted else "🔊 음악")
 
     # ---------- 관리자 동작 ----------
     def toggle_admin(self):
@@ -1280,6 +1315,7 @@ class GamePanel(QWidget):
         """창을 닫을 때 호출 (조종 / 카메라 스레드 정지)"""
         self.flow_timer.stop()
         self.stop_teleop()
+        self.sound.stop()
         self.camera.stop()
         if self.spectator:
             self.spectator.close()
