@@ -4,3 +4,4 @@ mediapipe>=0.10.14     # Tasks API (HandLandmarker) 사용
 opencv-python>=4.8
 numpy
 pillow                 # 카메라 화면 한글 표시용 (없으면 영문으로 표시)
+PyQt6                  # game_ui.py 게임 UI 화면
