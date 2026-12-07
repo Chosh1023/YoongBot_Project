@@ -142,7 +142,7 @@ def test_camera_open_failure_is_reported(tmp_path):
 
 # ---------------------------------------------------------- 팀 손 인식 모듈 (gesture_input.py)
 GESTURE_DIR = Path(os.environ.get(
-    "GESTURE_DIR", HERE.parent / "YoogBot_Project" / "YoogBot_Project-main"))
+    "GESTURE_DIR", HERE.parent / "YoongBot_Project" / "YoongBot_Project-main"))
 if (GESTURE_DIR / "gesture_input.py").exists():
     sys.path.insert(0, str(GESTURE_DIR))
 
