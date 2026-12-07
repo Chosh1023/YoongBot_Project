@@ -1,4 +1,4 @@
-# YoogBot_Project
+# YoongBot_Project
 
 협동로봇실습 최종 프로젝트입니다. 노트북 카메라로 손 제스처를 인식해 로봇팔을 조종하고, 공깃돌을 집어 떨어뜨립니다.
 
@@ -26,11 +26,11 @@
 ### 1. 저장소 받기
 
 ```powershell
-git clone https://github.com/Chosh1023/YoogBot_Project.git
+git clone https://github.com/Chosh1023/YoongBot_Project.git
 ```
 
 ```powershell
-cd YoogBot_Project
+cd YoongBot_Project
 ```
 
 ### 2. 가상환경 만들기

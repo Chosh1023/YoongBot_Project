@@ -1,5 +1,5 @@
 # =========================================================
-# YoogBot 텔레오퍼레이션 DRL  (DART Studio 에서 실행, Python 문법)
+# YoongBot 텔레오퍼레이션 DRL  (DART Studio 에서 실행, Python 문법)
 #
 #   PC 의 robot_server.py 에 접속해서 손 제스처 명령을 받아 로봇팔을 움직인다.
 #   수업 Quiz_5 의 dart_studio.py 와 같은 접속 방식 / 그리퍼 출력을 쓴다.

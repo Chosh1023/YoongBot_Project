@@ -15,7 +15,7 @@ from PyQt6.QtGui import (QBrush, QColor, QFont, QImage, QLinearGradient, QPainte
 from PyQt6.QtWidgets import (QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QLineEdit, QPushButton,
                              QSizePolicy, QVBoxLayout, QWidget)
 
-GAME_TITLE = "YoogBot 챌린지"
+GAME_TITLE = "YoongBot 챌린지"
 GAME_SUBTITLE = "손짓으로 로봇팔을 조종해 움직이는 바구니에 공깃돌을 넣어라!"
 COUNTDOWN_S = 3                 # 사진 찍기 전 카운트다운 (초)
 FACE_BOX = (0.5, 0.56, 0.74)    # 사진 찍는 영역 : 가운데 x, 가운데 y, 한 변 (영상 높이 대비). 위쪽 상태 바를 피한다

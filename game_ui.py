@@ -1,4 +1,4 @@
-"""YoogBot: independent levels and Arduino conveyor integration. See README."""
+"""YoongBot: independent levels and Arduino conveyor integration. See README."""
 import csv
 import math
 import shutil
@@ -930,7 +930,7 @@ class GamePanel(QWidget):
             self.game.photo_urls[p] = ''
             if photo is not None and not photo.isNull():
                 if self._photo_dir is None:
-                    self._photo_dir = tempfile.mkdtemp(prefix='yoogbot_players_')
+                    self._photo_dir = tempfile.mkdtemp(prefix='yoongbot_players_')
                 self._photo_count += 1              # 파일 이름을 매번 바꿔 예전 사진이 캐시에서 나오지 않게
                 path = Path(self._photo_dir) / f'{p}_{self._photo_count}.png'
                 if make_avatar(photo, 128, PLAYER_COLOR.get(p, '#888')).save(str(path)):

@@ -16,7 +16,7 @@ BIND_IP = "0.0.0.0"
 SOCKET_PORT = 20000
 ACCESS_KEY = "KW_QUIZ3_CHANGE_ME"       # game_ui.py / dart_studio.py 와 같은 값
 DIRECTIONS = ("STOP", "LEFT", "RIGHT", "UP", "DOWN", "FORWARD", "BACKWARD")
-LOG = logging.getLogger("yoogbot.server")
+LOG = logging.getLogger("yoongbot.server")
 
 
 def valid_command(line):
