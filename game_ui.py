@@ -1,19 +1,23 @@
 """YoogBot: independent levels and Arduino conveyor integration. See README."""
 import csv
 import math
+import shutil
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QObject, QRectF, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QObject, QRectF, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPalette, QShortcut
 from PyQt6.QtNetwork import QAbstractSocket, QTcpSocket
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from bgm import GameSound
+from screens import LobbyScreen, ResultScreen, TitleScreen, make_avatar
 from teleop import PERIOD_S as TELEOP_PERIOD_S, STALE_S, Teleop
 from game_state import GameState
 from conveyor_controller import ConveyorController
@@ -48,6 +52,9 @@ CAMERA_CHOICES = ["gesture", "gesture:1", "0", "1", "test"]    # 목록 (직접 
 CAMERA_MIRROR = True                        # 거울처럼 좌우 반전 (사람이 보기 편하다. 표시만 바뀐다)
 CAMERA_AUTOSTART = True                     # 프로그램 시작하면 바로 카메라 켜기
 CAMERA_FPS = 30
+
+SHOW_TITLE_SCREEN = True                    # 단독 실행 때 시작 화면 -> 플레이어 입장 -> 게임 -> 결과 화면 순서로 진행
+RESULT_DELAY_MS = 1500                      # 게임이 끝나고 결과 화면으로 넘어가기까지 (팡파르를 먼저 듣는다)
 
 PLAYER_COLOR = {"A": "#2F6FED", "B": "#E8590C"}
 PLAYER_SOFT = {"A": "#E7EEFD", "B": "#FDEEE4"}
@@ -565,6 +572,10 @@ class TurnBanner(QLabel):
         else:
             color = PLAYER_COLOR.get(game.player, "#444")
             text = f"{game.stage}단계  ·  {game.names[game.player]} 차례"
+            url = getattr(game, "photo_urls", {}).get(game.player)
+            if url:
+                size = int(64 * self.scale)
+                text = f"<img src='{url}' width={size} height={size} style='vertical-align:middle'>&nbsp;&nbsp;" + text
             if status:
                 text += f"<br><small>{status}</small>"
         if text == self.text() and color == getattr(self, "color", None):
@@ -605,7 +616,10 @@ class ScoreBoard(QWidget):
             winner = p == g.winner
             self.cards[p].setStyleSheet(f'QGroupBox#playerCard{p} {{ background:white; border:{3 if current or winner else 1}px solid {color if current or winner else "#d0d5dd"}; border-radius:12px; margin-top:0px; }}')
             labs = self.labels[p]
-            labs[0].setText(g.names[p] + ('  ◀' if current else ''))
+            url = getattr(g, 'photo_urls', {}).get(p)
+            size = int(44 * self.scale)
+            photo = f"<img src='{url}' width={size} height={size} style='vertical-align:middle'>&nbsp;" if url else ''
+            labs[0].setText(photo + g.names[p] + ('  ◀' if current else ''))
             labs[1].setText(f'{g.total(p)} / {g.stages}')
             labs[2].setText('WIN' if winner else f'LEVEL {g.level(p)} · {(500,900,1300)[g.level(p)-1]} STEP/s')
             for i in range(g.stages):
@@ -639,6 +653,13 @@ class GamePanel(QWidget):
         self.flow_timer = QTimer(self)
         self.flow_timer.setInterval(100)
         self.flow_timer.timeout.connect(self._flow_tick)
+        self.sound = GameSound(self)
+        self._sound_key = None
+        self._photo_dir = None
+        self._photo_count = 0
+        if not hasattr(self.game, 'photos'):        # 입장 화면에서 찍은 사진 (QImage) / 배너·점수판에 넣을 파일 주소
+            self.game.photos = {p: None for p in self.game.players}
+            self.game.photo_urls = {p: '' for p in self.game.players}
 
         root = QVBoxLayout(self)
         head = QHBoxLayout()
@@ -646,6 +667,9 @@ class GamePanel(QWidget):
         for lab in (self.lbl_server,self.lbl_robot,self.lbl_conv):
             head.addWidget(lab)
         head.addStretch(1)
+        self.btn_sound = QPushButton('🔊 음악'); self.btn_sound.setCheckable(True)    # 눌림 = 음소거
+        self.btn_sound.setEnabled(self.sound.available); self.btn_sound.toggled.connect(self.toggle_sound)
+        head.addWidget(self.btn_sound)
         spectator = QPushButton('관중 화면'); spectator.clicked.connect(self.open_spectator); head.addWidget(spectator)
         root.addLayout(head)
         bar = QHBoxLayout()
@@ -675,11 +699,12 @@ class GamePanel(QWidget):
         self.log_view = QPlainTextEdit(); self.log_view.setReadOnly(True); self.log_view.setMaximumBlockCount(500); side.addWidget(self.log_view, 1)
         esc = QShortcut(QKeySequence('Esc'), self); esc.setContext(Qt.ShortcutContext.WindowShortcut)
         esc.activated.connect(lambda: self.stop_teleop('Esc 정지'))
-        for btn in (self.btn_start,self.btn_success,self.btn_failure,self.btn_zero,self.btn_stop):
+        for btn in (self.btn_start,self.btn_success,self.btn_failure,self.btn_zero,self.btn_stop,self.btn_sound):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.camera.camera_state.connect(self._on_camera_state)
         self.conveyor.line_received.connect(self._on_conveyor_line)
         self.conveyor.link_changed.connect(self._on_conveyor_link)
+        if self.sound.error: self.log(self.sound.error)
         self.log('Arduino 연결 후 바구니를 실제 HOME 위치에 놓고 ZERO를 지정하세요.')
         self.refresh(); self.flow_timer.start()
         if CAMERA_AUTOSTART:
@@ -885,9 +910,52 @@ class GamePanel(QWidget):
     def reset_game(self, checked=False):
         if self.phase not in ('idle','finished','fault') or self.zero_pending: return
         if QMessageBox.question(self,'새 게임','점수와 기록을 초기화할까요?') != QMessageBox.StandardButton.Yes: return
+        self.new_game()
+
+    def new_game(self):
+        """확인 창 없이 점수 초기화 (조종 / 복귀 중이면 하지 않는다)"""
+        if self.phase not in ('idle','finished','fault') or self.zero_pending: return False
         self.game.reset(); self.active_level = None
         self.phase = 'idle' if self.home_known else 'fault'
         self.refresh()
+        return True
+
+    def set_players(self, info):
+        """입장 화면 결과 반영. info : {플레이어: (이름, 사진 QImage 또는 None)}
+        사진은 배너 / 점수판 글자 속에 넣기 위해 동그랗게 잘라 임시 폴더에 저장한다 (프로그램을 닫으면 지운다)"""
+        for p, (name, photo) in info.items():
+            if p not in self.game.names: continue
+            self.game.names[p] = name.strip() or f'플레이어 {p}'
+            self.game.photos[p] = photo
+            self.game.photo_urls[p] = ''
+            if photo is not None and not photo.isNull():
+                if self._photo_dir is None:
+                    self._photo_dir = tempfile.mkdtemp(prefix='yoogbot_players_')
+                self._photo_count += 1              # 파일 이름을 매번 바꿔 예전 사진이 캐시에서 나오지 않게
+                path = Path(self._photo_dir) / f'{p}_{self._photo_count}.png'
+                if make_avatar(photo, 128, PLAYER_COLOR.get(p, '#888')).save(str(path)):
+                    self.game.photo_urls[p] = QUrl.fromLocalFile(str(path)).toString()
+        self.log('플레이어 입장 : ' + ', '.join(self.game.names[p] for p in self.game.players))
+        self.refresh()
+
+    # ---------- 배경음악 ----------
+    def _sync_sound(self):
+        """한 턴 (로봇 출발 ~ HOME 복귀) 동안 단계별 배경음악, 게임이 끝나면 팡파르, 그 밖에는 조용히"""
+        if self.phase in ('starting_robot','starting_belt','play','stopping_robot','returning'):
+            key = ('play', self.game.turn)
+        elif self.game.finished:
+            key = ('finish',)
+        else:
+            key = None
+        if key == self._sound_key: return
+        self._sound_key = key
+        if key is None: self.sound.stop()
+        elif key[0] == 'play': self.sound.play(self.active_level or self.game.stage)
+        else: self.sound.finish()
+
+    def toggle_sound(self, muted):
+        self.sound.set_muted(muted)
+        self.btn_sound.setText('🔇 음악' if muted else '🔊 음악')
 
     def status_line(self):
         msg = {'idle':'게임 시작 대기','ready':'손을 흔들어 주세요','starting_robot':'로봇 시작 위치 이동 중','starting_belt':'컨베이어 시작 확인 중','play':'조종 중 · 컨베이어 왕복','stopping_robot':'로봇 정지 확인 중','returning':'현재 왕복 완료 후 HOME 복귀 중','fault':'정지 / HOME 재설정 필요','finished':'게임 종료'}[self.phase]
@@ -912,6 +980,7 @@ class GamePanel(QWidget):
         result_ok = self.phase=='play' and self.teleop.ready and self.game.pending is None
         self.btn_success.setEnabled(result_ok); self.btn_failure.setEnabled(result_ok)
         self.btn_stop.setEnabled(self.conveyor.opened or self.robot_ok)
+        self._sync_sound()
         self.update_overlay(); self.changed.emit()
         if self.spectator: self.spectator.banner.render_state(self.game,status)
 
@@ -946,8 +1015,12 @@ class GamePanel(QWidget):
         self.flow_timer.stop()
         self.stop_teleop('프로그램 종료')
         self.conveyor.close()
+        self.sound.stop()
         self.camera.stop()
         if self.spectator: self.spectator.close()
+        if self._photo_dir:                         # 참가자 사진은 남기지 않는다
+            shutil.rmtree(self._photo_dir, ignore_errors=True)
+            self._photo_dir = None
 
 
 class SpectatorWindow(QWidget):
@@ -1003,9 +1076,18 @@ class GameWindow(QMainWindow):
         self.link.socket.stateChanged.connect(lambda _: self.update_conn())
 
         central = QWidget()
+        self.game_page = central
         lay = QVBoxLayout(central)
         lay.setContentsMargins(8, 8, 8, 8)
         bar = QHBoxLayout()
+        self.btn_home = QPushButton("🏠 처음 화면")
+        self.btn_lobby = QPushButton("👥 플레이어 입장")
+        self.btn_home.clicked.connect(self.show_title)
+        self.btn_lobby.clicked.connect(self.show_lobby)
+        for b in (self.btn_home, self.btn_lobby):
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            bar.addWidget(b)
+        bar.addSpacing(16)
         bar.addWidget(QLabel("서버 IP"))
         self.ip = QLineEdit(DEFAULT_SERVER_IP)
         self.ip.setFixedWidth(160)
@@ -1020,11 +1102,134 @@ class GameWindow(QMainWindow):
         bar.addStretch(1)
         lay.addLayout(bar)
         lay.addWidget(self.panel, 1)
-        self.setCentralWidget(central)
-        self.setStyleSheet("QMainWindow, QWidget#central { background:#f7f7f7; }"
-                           "QLineEdit { background:white; border:1px solid #bfc4cb; border-radius:4px;"
-                           " padding:5px; font-size:13px; }")
+        central.setStyleSheet("QLineEdit { background:white; border:1px solid #bfc4cb; border-radius:4px;"
+                              " padding:5px; font-size:13px; }")
+
+        # --- 화면 넘기기 : 시작 -> 입장 -> 게임 -> 결과 ---
+        self.title = TitleScreen()
+        self.lobby = LobbyScreen(self.panel.game.players, PLAYER_COLOR, sound=self.panel.sound)
+        self.result = ResultScreen()
+        self.stack = QStackedWidget()
+        for page in (self.title, self.lobby, central, self.result):
+            self.stack.addWidget(page)
+        self.setCentralWidget(self.stack)
+        self.setStyleSheet("QMainWindow { background:#f7f7f7; }")
+
+        self.title.start_clicked.connect(self.show_lobby)
+        self.title.skip_clicked.connect(self.show_game)
+        self.lobby.back.connect(self.show_title)
+        self.lobby.start_game.connect(self.start_from_lobby)
+        self.lobby.camera_request.connect(lambda: self.panel.camera.start())
+        self.panel.camera.frame_ready.connect(self.lobby.set_frame)
+        self.panel.camera.camera_state.connect(
+            lambda on: self.lobby.set_camera(on, self.panel.camera.status_text))
+        self.result.again.connect(self.play_again)
+        self.result.new_players.connect(self.show_lobby)
+        self.result.home.connect(self.show_title)
+        self.result.board.connect(self.show_game)
+        self.panel.changed.connect(self._on_panel_changed)
+        self._result_pending = False
+        self.lobby.set_camera(self.panel.camera.running, self.panel.camera.status_text)
+
+        # 시작 / 입장 화면에서는 손 흔들기로도 넘어간다
+        self._waving = False
+        self._wave_block_until = 0.0
+        self.wave_timer = QTimer(self)
+        self.wave_timer.setInterval(100)
+        self.wave_timer.timeout.connect(self._poll_wave)
+        self.wave_timer.start()
+
         self.update_conn()
+        self.show_title() if SHOW_TITLE_SCREEN else self.show_game()
+
+    # ---------- 화면 넘기기 ----------
+    def _go(self, page):
+        self.stack.setCurrentWidget(page)
+        page.setFocus()
+        self._wave_block_until = time.monotonic() + 1.5     # 화면이 바뀐 직후 같은 손 흔들기로 또 넘어가지 않게
+
+    def _stop_if_running(self, reason):
+        """조종 / 복귀 중일 때만 정지한다 (멈춰 있을 때 정지하면 HOME 을 다시 지정해야 하므로)"""
+        if self.panel.phase not in ("idle", "fault", "finished"):
+            self.panel.stop_teleop(reason)
+
+    def show_title(self):
+        self._stop_if_running("처음 화면으로 이동해 정지")
+        self.lobby.cancel()
+        self._go(self.title)
+        self.panel.sound.lobby()
+        self.update_conn()
+
+    def show_lobby(self):
+        self._stop_if_running("플레이어 입장 화면으로 이동해 정지")
+        g = self.panel.game
+        new_people = self.stack.currentWidget() is self.result      # 결과 화면의 '새 플레이어'
+        self._fresh_game()
+        self.lobby.reset({p: f"플레이어 {p}" for p in g.players} if new_people else g.names)
+        self._go(self.lobby)
+        self.panel.sound.lobby()
+        if not self.panel.camera.worker:                    # 사진을 찍을 수 있게 카메라를 켠다
+            self.panel.camera.start()
+
+    def show_game(self):
+        self._go(self.game_page)
+        if self.panel.phase in ("idle", "fault", "ready"):
+            self.panel.sound.stop()                         # 대기 화면 음악 끄기 (턴이 시작되면 게임 음악)
+
+    def _fresh_game(self):
+        """점수가 남아 있을 때만 초기화 (처음 상태면 그대로 둔다)"""
+        g = self.panel.game
+        if g.finished or g.history or g.turn:
+            self.panel.new_game()
+
+    def start_from_lobby(self, info):
+        self._fresh_game()
+        self.panel.set_players(info)
+        self._begin_match()
+
+    def play_again(self):
+        self._fresh_game()
+        self._begin_match()
+
+    def _begin_match(self):
+        self.show_game()
+        reason = self.panel.teleop_block_reason()
+        if reason or self.panel.phase != "idle":
+            self.panel.log(f"게임 준비 완료 - {reason or 'HOME 지정 필요'} (준비되면 '게임 시작')")
+        else:
+            self.panel.start_game()                         # 바로 첫 참가자의 손 흔들기를 기다린다
+
+    def _on_panel_changed(self):
+        g = self.panel.game
+        if g.finished and not self._result_pending and self.stack.currentWidget() is self.game_page:
+            self._result_pending = True
+            QTimer.singleShot(RESULT_DELAY_MS, self._show_result)
+        elif not g.finished:
+            self._result_pending = False
+        self.update_conn()
+
+    def _show_result(self):
+        g = self.panel.game
+        if not (self._result_pending and g.finished):
+            return
+        self.result.show_result(g, g.photos, PLAYER_COLOR)
+        self._go(self.result)
+
+    def _poll_wave(self):
+        page = self.stack.currentWidget()
+        gi = self.panel.camera.gesture
+        waving = False
+        if gi is not None and gi.running and page in (self.title, self.lobby):
+            st = gi.get_state()
+            waving = st.wave_start is not None and time.monotonic() - st.timestamp <= STALE_S
+        rising, self._waving = waving and not self._waving, waving
+        if not rising or time.monotonic() < self._wave_block_until:
+            return
+        if page is self.title:
+            self.show_lobby()
+        elif page is self.lobby:
+            self.lobby.trigger()
+            self._wave_block_until = time.monotonic() + 1.0
 
     def on_link(self, ok, text):
         self.panel.set_server_connected(ok, text)
@@ -1033,8 +1238,18 @@ class GameWindow(QMainWindow):
     def update_conn(self):
         self.btn_conn.setEnabled(self.link.idle)
         self.btn_disc.setEnabled(not self.link.idle)
+        if not hasattr(self, "title"):
+            return
+        p = self.panel
+
+        def dot(ok, text):
+            return f"<span style='color:{'#4ADE80' if ok else '#F87171'}'>●</span> {text}"
+        self.title.set_status("&nbsp;&nbsp;&nbsp;".join((
+            dot(p.server_ok, "서버"), dot(p.robot_ok, "로봇"),
+            dot(p.conveyor.ready and p.home_known, "컨베이어"), dot(p.camera.running, "카메라"))))
 
     def closeEvent(self, event):
+        self.wave_timer.stop()
         self.panel.shutdown()               # 연결을 끊기 전에 조종 정지를 보낸다
         self.link.close()
         super().closeEvent(event)
