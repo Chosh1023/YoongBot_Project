@@ -19,13 +19,14 @@
     3. 이동     기준점에서 벗어난 방향으로 이동 (주먹, 보자기 둘 다 가능)
                   좌/우   state.move = "LEFT" / "RIGHT" / "STOP"
                   위/아래 state.lift = "UP"   / "DOWN"  / "STOP"
-    4. 그리퍼   잠금이 풀린 상태에서 손 모양을 바꾸면 이벤트가 발생하고 다시 잠긴다.
-                  보자기 → 주먹 : "GRIP"   (공깃돌 집기)
-                  주먹 → 보자기 : "UNGRIP" (그리퍼 열기)
+    4. 그리퍼   손 모양을 바꾸면 바로 이벤트가 발생한다. 이동 잠금은 그대로 유지된다. (다시 기다릴 필요 없음)
+                  보자기 → 주먹 : "GRIP"   (공깃돌 집기)   잠금이 풀려 있을 때만
+                  주먹 → 보자기 : "UNGRIP" (그리퍼 열기)   잠겨 있어도 발생 (놓는 타이밍을 놓치지 않게)
 
-    * 잠겨 있을 때 손 모양을 바꾸면 이벤트가 없다. 처음 보이는 손이 주먹이어도 GRIP 은 나오지 않는다.
-    * 다시 잠기는 경우 : 손을 한 프레임이라도 놓침, 확정 제스처가 바뀜,
-      애매한 손 모양이 UNKNOWN_LOCK_S(1초) 이상 지속, 카메라 영상을 읽지 못함.
+    * 처음 보이는 손이 주먹이어도 GRIP 은 나오지 않는다.
+    * 놓기는 RELEASE_FRAMES(2프레임), 나머지는 STABLE_FRAMES(4프레임) 만에 확정한다.
+    * 다시 잠기는 경우 : 손을 한 프레임이라도 놓침, 애매한 손 모양이 UNKNOWN_LOCK_S(1초) 이상 지속,
+      카메라 영상을 읽지 못함, 로봇 코드가 lock() 호출.
       잠깐 애매하거나 모양이 바뀌는 중에는 잠그지 않고 그동안만 정지한다.
     * 좌/우는 카메라를 보고 있는 사람 기준이다. (화면은 거울 모드)
       로봇 좌표계의 어느 방향(+y / -y 등)으로 보낼지는 로봇 제어 쪽에서 정한다.
@@ -100,6 +101,7 @@ MIRROR = True                  # 거울 모드 (사용자 기준 오른쪽 = 화
 FOLDED_RATIO = 0.95            # 이보다 작으면 그 손가락은 '접힘'
 EXTENDED_RATIO = 1.15          # 이보다 크면 그 손가락은 '펴짐'
 STABLE_FRAMES = 4              # 같은 제스처가 연속 몇 프레임 나와야 확정할지 (오인식 방지)
+RELEASE_FRAMES = 2             # 주먹 → 보자기(놓기)는 반응이 빨라야 하므로 더 적게
 LOST_TIMEOUT_S = 0.5           # 손이 이 시간(초) 이상 안 보이면 gesture = NONE
 
 # ── 이동 잠금 해제 (주먹 / 보자기로 손을 가만히 두면 이동 가능) ──
@@ -298,6 +300,13 @@ class GestureTracker:
     def candidate_count(self):
         return self._candidate_count
 
+    @property
+    def candidate_need(self):
+        """확정 대기 중인 제스처가 확정되려면 필요한 프레임 수"""
+        if self._stable == "FIST" and self._candidate == "OPEN":
+            return RELEASE_FRAMES
+        return STABLE_FRAMES
+
     def process(self, frame_bgr, now=None):
         now = time.monotonic() if now is None else now
         ts_ms = max(int(now * 1000), self._last_ts_ms + 1)   # VIDEO 모드는 타임스탬프가 계속 증가해야 함
@@ -414,8 +423,8 @@ class GestureTracker:
             self.anchor_x, self.anchor_y = x, y
 
     def _update_gesture(self, raw):
-        """원시 판정값을 STABLE_FRAMES 만큼 확인한 뒤 확정한다.
-        제스처가 바뀌면 이동을 잠그고, 잠금이 풀린 상태에서 바뀐 경우에만 이벤트를 돌려준다."""
+        """원시 판정값을 candidate_need 프레임 만큼 확인한 뒤 확정하고, 바뀌는 순간 이벤트를 돌려준다.
+        이동 잠금은 바꾸지 않는다. GRIP 은 잠금이 풀려 있을 때만, UNGRIP 은 항상 발생한다."""
         if raw == "UNKNOWN":                 # 애매한 손 모양은 무시 (이전 확정값 유지)
             return None
         if raw == self._stable:
@@ -428,17 +437,18 @@ class GestureTracker:
         else:
             self._candidate = raw
             self._candidate_count = 1
-        if self._candidate_count < STABLE_FRAMES:
+        if self._candidate_count < self.candidate_need:
             return None
 
-        was_armed = self._armed              # 풀려 있었다면 직전 제스처는 raw 의 반대 모양
+        prev = self._stable
         self._stable = raw
         self._candidate = None
         self._candidate_count = 0
-        self.lock()
-        if not was_armed:
-            return None
-        return "GRIP" if raw == "FIST" else "UNGRIP"
+        if prev == "FIST" and raw == "OPEN":
+            return "UNGRIP"
+        if prev == "OPEN" and raw == "FIST" and self._armed:
+            return "GRIP"
+        return None
 
 
 def _shade(frame, x1, y1, x2, y2, color, alpha):
@@ -549,10 +559,10 @@ def draw_status_bar(frame, tracker, state, items):
 
     cand = tracker.candidate
     if cand:
-        n = tracker.candidate_count
-        sub = _t(f"{GESTURE_KO[cand]} 판정 중 {n}/{STABLE_FRAMES}", f"{cand} {n}/{STABLE_FRAMES}")
+        n, need = tracker.candidate_count, tracker.candidate_need
+        sub = _t(f"{GESTURE_KO[cand]} 판정 중 {n}/{need}", f"{cand} {n}/{need}")
         cv2.rectangle(frame, (10, BAR_H - 9), (cell - 10, BAR_H - 5), (70, 70, 70), -1)
-        cv2.rectangle(frame, (10, BAR_H - 9), (10 + (cell - 20) * n // STABLE_FRAMES, BAR_H - 5),
+        cv2.rectangle(frame, (10, BAR_H - 9), (10 + (cell - 20) * n // need, BAR_H - 5),
                       GESTURE_COLORS[cand], -1)
     elif state.hand:
         sub = _t(f"현재 모양: {GESTURE_KO.get(tracker.raw_gesture, '-')}", f"raw: {tracker.raw_gesture}")
@@ -682,6 +692,7 @@ class GestureInput:
         self._lock = threading.Lock()
         self._events = queue.Queue(maxsize=32)
         self._stop_flag = threading.Event()
+        self._lock_request = threading.Event()
         self._thread = None
         self._cap = None
         self._tracker = None
@@ -724,6 +735,10 @@ class GestureInput:
             return self._events.get_nowait()
         except queue.Empty:
             return None
+
+    def lock(self):
+        """이동을 잠근다. (턴 전환 / 로봇 조종 시작 때) 다음 프레임에 적용된다."""
+        self._lock_request.set()
 
     def clear_events(self):
         """로봇이 동작하는 동안 쌓인 이벤트를 버릴 때 사용"""
@@ -768,6 +783,9 @@ class GestureInput:
                     continue
                 read_fail = 0
 
+                if self._lock_request.is_set():
+                    self._lock_request.clear()
+                    self._tracker.lock()
                 if MIRROR:
                     frame = cv2.flip(frame, 1)
                 state = self._tracker.process(frame)
@@ -815,7 +833,7 @@ def main():
     gi.start()
     print("제스처 인식 시작 - 창에서 q / ESC 로 종료")
     print(f"  주먹/보자기로 {ARM_HOLD_S:g}초 가만히 → 잠금 해제,  그 상태에서 상하좌우 이동")
-    print("  잠금 해제 상태에서 주먹으로 바꾸면 GRIP,  보자기로 바꾸면 UNGRIP\n")
+    print("  잠금 해제 상태에서 주먹으로 바꾸면 GRIP,  주먹에서 보자기로 펴면 바로 UNGRIP\n")
 
     last = None
     try:

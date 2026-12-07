@@ -24,6 +24,9 @@ HERE = Path(__file__).resolve().parent
 APP = game_ui.make_app(["test"])
 
 
+game_ui.CAMERA_AUTOSTART = False    # 테스트에서는 실제 카메라를 자동으로 열지 않는다
+
+
 def pump(cond, timeout=5.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:

@@ -26,6 +26,11 @@
   필요 패키지 : pip install PyQt6 opencv-python mediapipe numpy pillow
                (opencv / mediapipe 가 없으면 카메라만 꺼지고 나머지는 동작)
 
+  손 제스처 로봇 조종 (teleop.py)
+    - robot_server.py 에 접속한 뒤 '게임 시작' (관리자 모드 불필요). 손 인식 카메라가 꺼져 있으면 함께 켠다.
+    - 조종 중에는 이 UI 가 gi.get_event() 큐를 읽어 로봇으로 보낸다.
+    - 턴 변경 / 카메라 끄기 / Esc / 창 닫기 때 조종을 멈춘다. 다음 참가자는 '게임 시작'을 다시 누른다.
+
 INTEGRATION (client.py 에 붙이는 방법)
     # 1) 맨 위 import
     from game_ui import GamePanel
@@ -54,10 +59,12 @@ from PyQt6.QtWidgets import (
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from teleop import PERIOD_S as TELEOP_PERIOD_S, Teleop
+
 # ---------------------------------------------------------
 # server.py / client.py 와 반드시 같아야 하는 값
 # ---------------------------------------------------------
-DEFAULT_SERVER_IP = "127.0.0.1"
+DEFAULT_SERVER_IP = "192.168.137.50"
 SOCKET_PORT = 20000                     # server.py SOCKET_PORT
 ACCESS_KEY = "KW_QUIZ3_CHANGE_ME"       # server.py / client.py / DRL 의 ACCESS_KEY
 
@@ -79,7 +86,7 @@ RESULT_CSV = Path(__file__).with_name("game_results.csv")
 CAMERA_SOURCE = "gesture"                   # 기본 소스 : gesture / 웹캠 번호 / 스트림 주소 / "test"
 CAMERA_CHOICES = ["gesture", "gesture:1", "0", "1", "test"]    # 목록 (직접 입력도 가능)
 CAMERA_MIRROR = True                        # 거울처럼 좌우 반전 (사람이 보기 편하다. 표시만 바뀐다)
-CAMERA_AUTOSTART = False                    # 프로그램 시작하면 바로 카메라 켜기
+CAMERA_AUTOSTART = True                     # 프로그램 시작하면 바로 카메라 켜기
 CAMERA_FPS = 30
 
 PLAYER_COLOR = {"A": "#2F6FED", "B": "#E8590C"}
@@ -798,6 +805,11 @@ class GamePanel(QWidget):
         self.robot_busy = False
         self.robot_text = "-"
         self.spectator = None
+        self.teleop = Teleop(lambda line: bool(self.send and self.send(line)))
+        self.teleop_timer = QTimer(self)
+        self.teleop_timer.setInterval(int(TELEOP_PERIOD_S * 1000))
+        self.teleop_timer.timeout.connect(self._teleop_tick)
+        self.start_pending = False          # '게임 시작'을 눌렀고 카메라가 켜지기를 기다리는 중
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
@@ -841,6 +853,18 @@ class GamePanel(QWidget):
         side = QVBoxLayout()
         side.setSpacing(12)
         body.addLayout(side, 2)
+
+        # --- 게임 시작 (참가자용, 관리자 모드가 아니어도 보인다) ---
+        self.btn_teleop = QPushButton("▶ 게임 시작")
+        self.btn_teleop.setObjectName("start")
+        self.btn_teleop.setFocusPolicy(Qt.FocusPolicy.NoFocus)      # 키보드 입력으로 로봇이 시작되지 않게
+        self.btn_teleop.clicked.connect(self.toggle_teleop)
+        side.addWidget(self.btn_teleop)
+        self.lbl_teleop = QLabel()
+        self.lbl_teleop.setWordWrap(True)
+        self.lbl_teleop.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_teleop.setStyleSheet("color:#555; font-size:13px;")
+        side.addWidget(self.lbl_teleop)
         side.addWidget(self.board)
 
         # --- 관리자 영역 ---
@@ -878,7 +902,7 @@ class GamePanel(QWidget):
             names.addWidget(e)
             self.name_edits[p] = e
         grid.addLayout(names, 3, 0, 1, 3)
-        hint = QLabel("단축키 :  +  성공  ·  -  정정  ·  →  다음 턴  ·  ←  이전 턴")
+        hint = QLabel("단축키 :  +  성공  ·  -  정정  ·  →  다음 턴  ·  ←  이전 턴  ·  Esc  조종 정지")
         hint.setStyleSheet("color:#888; font-size:12px;")
         grid.addWidget(hint, 4, 0, 1, 3)
         side.addWidget(self.admin_box)
@@ -889,12 +913,17 @@ class GamePanel(QWidget):
         side.addWidget(self.log_view, 1)            # 남는 높이는 로그가 차지 (위쪽 간격이 벌어지지 않게)
 
         ctx = Qt.ShortcutContext.WidgetWithChildrenShortcut
+        self.camera.camera_state.connect(self._on_camera_state)
         for keys, fn in ((("+", "="), lambda: self.add_point(1)), (("-",), lambda: self.add_point(-1)),
                          (("Right",), self.next_turn), (("Left",), self.prev_turn)):
             for k in keys:
                 sc = QShortcut(QKeySequence(k), self)
                 sc.setContext(ctx)
                 sc.activated.connect(lambda fn=fn: self.admin and fn())
+        # 정지 키는 창 어디에 포커스가 있어도, 관리자 여부와 상관없이 동작한다
+        esc = QShortcut(QKeySequence("Esc"), self)
+        esc.setContext(Qt.ShortcutContext.WindowShortcut)
+        esc.activated.connect(lambda: self.stop_teleop("조종 정지 (Esc)"))
 
         self.setStyleSheet("""
             QPushButton { background:#ffffff; border:1px solid #c5c9d1; border-radius:6px;
@@ -906,6 +935,10 @@ class GamePanel(QWidget):
                                font-size:18px; font-weight:700; padding:14px; }
             QPushButton#plus:disabled { background:#bfe3cd; border-color:#bfe3cd; }
             QPushButton#next { font-size:16px; font-weight:700; }
+            QPushButton#start { background:#2F6FED; color:white; border-color:#2F6FED;
+                                font-size:20px; font-weight:700; padding:16px; }
+            QPushButton#start[running="true"] { background:#C0392B; border-color:#C0392B; }
+            QPushButton#start:disabled { background:#eceef2; color:#a8adb5; border-color:#e1e4e8; }
             QGroupBox { font-size:14px; font-weight:600; border:1px solid #d0d0d0; border-radius:8px;
                         margin-top:10px; padding-top:12px; background:#fafafa; }
             QGroupBox::title { subcontrol-origin: margin; left:10px; padding:0 4px; }
@@ -921,6 +954,7 @@ class GamePanel(QWidget):
     def set_server_connected(self, ok, text=""):
         self.server_ok = ok
         if not ok:
+            self.stop_teleop("서버 연결이 끊겨 조종 정지")
             self.robot_ok = False
             self.robot_busy = False
         if text:
@@ -936,8 +970,20 @@ class GamePanel(QWidget):
         elif event == "ROBOT":
             self.robot_ok = parts[1:2] == ["CONNECTED"]
             if not self.robot_ok:
+                self.stop_teleop("로봇 연결이 끊겨 조종 정지")
                 self.robot_busy = False
             self.log("로봇 " + ("연결됨" if self.robot_ok else "연결 끊김"))
+        elif event == "TELEOP" and len(parts) >= 2:
+            self.teleop.on_robot_line(line)
+            self.robot_text = {"MOVING": "시작 위치로 이동", "PICKING": "집는 중", "READY": "조종 중",
+                               "OFF": "대기", "BLOCKED": "조종 거부"}.get(parts[1], parts[1])
+            self.log("로봇 조종 · " + self.robot_text + "".join(f" ({reason})" for reason in parts[2:]))
+            if not self.teleop.active:
+                self.teleop_timer.stop()
+        elif event == "LIMIT" and len(parts) >= 2:
+            self.log(f"이동 범위 끝: {DIRECTION_KO.get(parts[1], parts[1])}")
+        elif event in ("GRIPPER_ON", "GRIPPER_OFF"):
+            self.log("그리퍼 " + ("닫힘" if event == "GRIPPER_ON" else "열림"))
         elif event == "STATE" and len(parts) >= 2:
             self.robot_busy = parts[1] == "BUSY"
             self.robot_text = {"BUSY": "동작 중", "IDLE": "대기", "ERROR": "오류"}.get(parts[1], parts[1])
@@ -953,6 +999,91 @@ class GamePanel(QWidget):
 
     def robot_command(self):
         return ROBOT_COMMAND_PER_STAGE.get(self.game.stage, ROBOT_COMMAND)
+
+    # ---------- 손 제스처 로봇 조종 ----------
+    def teleop_block_reason(self):
+        """게임을 시작할 수 없는 이유 (시작할 수 있으면 빈 문자열)"""
+        if self.game.finished:
+            return "게임이 끝났습니다 (새 게임은 관리자 모드)"
+        if not (self.send and self.server_ok):
+            return "서버에 연결해 주세요"
+        if not self.robot_ok:
+            return "로봇이 연결되지 않았습니다 (DART Studio 실행 확인)"
+        return ""
+
+    def can_teleop(self):
+        gi = self.camera.gesture
+        return bool(not self.teleop_block_reason()
+                    and self.camera.running and gi is not None and gi.running)
+
+    def toggle_teleop(self):
+        if self.teleop.active or self.start_pending:
+            self.stop_teleop("조종 정지")
+        elif self.can_teleop():
+            self._begin_teleop()
+        elif not self.teleop_block_reason():            # 손 인식 카메라부터 켠다
+            source = self.camera.source.currentText().strip()
+            self.camera.start(source if parse_gesture_source(source) is not None else "gesture")
+            self.start_pending = True
+            self.log("손 인식 카메라를 켭니다")
+            self.update_teleop_button()
+
+    def _begin_teleop(self):
+        self.start_pending = False
+        if self.teleop.start(self.camera.gesture):
+            self.teleop_timer.start()
+            g = self.game
+            self.log(f"게임 시작 - {g.stage}단계 {g.names[g.player]} · 로봇이 시작 위치로 이동합니다")
+        self.update_teleop_button()
+
+    def _on_camera_state(self, _running):
+        if self.start_pending:
+            if self.can_teleop():
+                self._begin_teleop()
+            elif self.camera.worker is None:            # 열기 실패 / 사용자가 카메라를 끔
+                self.stop_teleop("카메라를 켜지 못해 게임을 시작하지 않았습니다")
+        self.update_teleop_button()
+
+    def stop_teleop(self, reason=""):
+        if not (self.teleop.active or self.start_pending):
+            return
+        self.start_pending = False
+        if self.teleop.active:
+            self.teleop.stop()
+            self.teleop_timer.stop()
+            if self.camera.gesture is not None:
+                self.camera.gesture.lock()
+        if reason:
+            self.log(reason)
+        self.update_teleop_button()
+
+    def _teleop_tick(self):
+        gi = self.camera.gesture
+        if gi is None or not gi.running:
+            self.stop_teleop("카메라가 꺼져 조종 정지")
+            return
+        self.teleop.tick(gi)
+
+    def update_teleop_button(self):
+        g = self.game
+        running = self.teleop.active or self.start_pending
+        reason = self.teleop_block_reason()
+        if self.start_pending:
+            label, hint = "■ 취소  (Esc)", "손 인식 카메라를 켜고 있습니다"
+        elif self.teleop.active:
+            label = "■ 정지  (Esc)"
+            hint = ("손을 1초 가만히 둔 뒤 움직이세요" if self.teleop.ready
+                    else "로봇이 움직이는 중입니다. 기다려 주세요")
+        else:
+            label = "▶ 게임 시작" + ("" if g.finished else f"  ·  {g.names[g.player]}")
+            hint = reason or "누르면 로봇이 시작 위치로 이동합니다"
+        self.btn_teleop.setText(label)
+        self.btn_teleop.setEnabled(running or not reason)
+        self.lbl_teleop.setText(hint)
+        if self.btn_teleop.property("running") != running:
+            self.btn_teleop.setProperty("running", running)
+            self.btn_teleop.style().unpolish(self.btn_teleop)
+            self.btn_teleop.style().polish(self.btn_teleop)
 
     # ---------- 관리자 동작 ----------
     def toggle_admin(self):
@@ -980,6 +1111,7 @@ class GamePanel(QWidget):
     def next_turn(self):
         if not self.game.next_turn():
             return
+        self.stop_teleop("턴이 바뀌어 조종 정지")
         if self.game.finished:
             self.log("게임 종료 - " + self.game.result_text())
             self.save_result()
@@ -989,11 +1121,13 @@ class GamePanel(QWidget):
 
     def prev_turn(self):
         if self.game.prev_turn():
+            self.stop_teleop("턴이 바뀌어 조종 정지")
             self.log(f"턴 되돌림 -> {self.game.stage}단계 {self.game.names[self.game.player]}")
             self.refresh()
 
     def jump_turn(self, index):
         if self.admin and self.game.set_turn(index):
+            self.stop_teleop("턴이 바뀌어 조종 정지")
             self.log(f"턴 지정 -> {self.game.stage}단계 {self.game.names[self.game.player]}")
             self.refresh()
 
@@ -1007,6 +1141,7 @@ class GamePanel(QWidget):
         if confirm and QMessageBox.question(self, "새 게임", "점수를 모두 지우고 새 게임을 시작할까요?") \
                 != QMessageBox.StandardButton.Yes:
             return
+        self.stop_teleop("새 게임이라 조종 정지")
         self.game.reset()
         self.log("새 게임 시작")
         self.refresh()
@@ -1041,6 +1176,7 @@ class GamePanel(QWidget):
     def open_spectator(self):
         if self.spectator is None:
             self.spectator = SpectatorWindow(self.game)
+            self.spectator.on_escape = lambda: self.stop_teleop("조종 정지 (Esc)")
             self.changed.connect(self.spectator.refresh)
             self.camera.frame_ready.connect(self.spectator.video.set_image)
             self.camera.camera_state.connect(lambda on: on or self.spectator.video.clear("카메라 꺼짐"))
@@ -1060,7 +1196,8 @@ class GamePanel(QWidget):
             v.update()
 
     def shutdown(self):
-        """창을 닫을 때 호출 (카메라 스레드 정지)"""
+        """창을 닫을 때 호출 (조종 / 카메라 스레드 정지)"""
+        self.stop_teleop()
         self.camera.stop()
         if self.spectator:
             self.spectator.close()
@@ -1091,6 +1228,7 @@ class GamePanel(QWidget):
         self.lbl_server.setText(dot(self.server_ok, "서버 " + ("연결" if self.server_ok else "미연결")))
         robot = ("연결 · " + self.robot_text) if self.robot_ok else "미연결"
         self.lbl_robot.setText(dot(self.robot_ok, "로봇 " + robot) + "   ")
+        self.update_teleop_button()
         self.update_overlay()
         self.changed.emit()
 
@@ -1107,6 +1245,7 @@ class SpectatorWindow(QWidget):
         lay.setContentsMargins(28, 24, 28, 24)
         lay.setSpacing(20)
         self.game = game
+        self.on_escape = None                       # Esc 를 눌렀을 때 조종 정지 (GamePanel 이 지정)
         self.banner = TurnBanner(scale=1.5)
         lay.addWidget(self.banner)
         body = QHBoxLayout()
@@ -1128,6 +1267,8 @@ class SpectatorWindow(QWidget):
         if event.key() == Qt.Key.Key_F11:
             self.showNormal() if self.isFullScreen() else self.showFullScreen()
         elif event.key() == Qt.Key.Key_Escape:
+            if self.on_escape:
+                self.on_escape()
             self.showNormal()
 
 
@@ -1178,8 +1319,8 @@ class GameWindow(QMainWindow):
         self.btn_disc.setEnabled(not self.link.idle)
 
     def closeEvent(self, event):
+        self.panel.shutdown()               # 연결을 끊기 전에 조종 정지를 보낸다
         self.link.close()
-        self.panel.shutdown()
         super().closeEvent(event)
 
 
