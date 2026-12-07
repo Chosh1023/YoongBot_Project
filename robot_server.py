@@ -2,7 +2,8 @@
 
   실행 :  python robot_server.py
   접속 규약은 수업 Quiz_5 의 server.py 와 같다 (ROLE,UI,<키> / ROLE,ROBOT,<키>, 줄바꿈 구분).
-  UI 가 보낼 수 있는 명령 : PING, TELEOP,ON, TELEOP,OFF, GRIP, UNGRIP, JOG,<방향>,<속도 0~1>
+  UI 가 보낼 수 있는 명령 : PING, TELEOP,ON, TELEOP,OFF, GRIP, UNGRIP, JOG,<방향>,<속도 0~1>,
+                            RATE,<속도 비율 0.1~1>
   로봇이 보낸 줄은 그대로 UI 로 전달한다.
 
   Quiz_5 server.py 와 같은 포트(20000)를 쓰므로 동시에 실행하지 않는다.
@@ -14,7 +15,7 @@ import logging
 BIND_IP = "0.0.0.0"
 SOCKET_PORT = 20000
 ACCESS_KEY = "KW_QUIZ3_CHANGE_ME"       # game_ui.py / dart_studio.py 와 같은 값
-DIRECTIONS = ("STOP", "LEFT", "RIGHT", "UP", "DOWN")
+DIRECTIONS = ("STOP", "LEFT", "RIGHT", "UP", "DOWN", "FORWARD", "BACKWARD")
 LOG = logging.getLogger("yoogbot.server")
 
 
@@ -23,6 +24,11 @@ def valid_command(line):
     if line in ("TELEOP,ON", "TELEOP,OFF", "GRIP", "UNGRIP"):
         return True
     parts = line.split(",")
+    if len(parts) == 2 and parts[0] == "RATE":
+        try:
+            return 0.1 <= float(parts[1]) <= 1.0
+        except ValueError:
+            return False
     if len(parts) != 3 or parts[0] != "JOG" or parts[1] not in DIRECTIONS:
         return False
     try:

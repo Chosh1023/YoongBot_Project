@@ -19,6 +19,8 @@
     3. 이동     기준점에서 벗어난 방향으로 이동 (주먹, 보자기 둘 다 가능)
                   좌/우   state.move = "LEFT" / "RIGHT" / "STOP"
                   위/아래 state.lift = "UP"   / "DOWN"  / "STOP"
+                  앞/뒤   state.depth = "FORWARD" / "BACKWARD" / "STOP"
+                          숫자 1 (검지만) = 앞,  숫자 2 (검지·중지) = 뒤.  손 위치와 상관없이 모양만 본다.
     4. 그리퍼   손 모양을 바꾸면 바로 이벤트가 발생한다. 이동 잠금은 그대로 유지된다. (다시 기다릴 필요 없음)
                   보자기 → 주먹 : "GRIP"   (공깃돌 집기)   잠금이 풀려 있을 때만
                   주먹 → 보자기 : "UNGRIP" (그리퍼 열기)   잠겨 있어도 발생 (놓는 타이밍을 놓치지 않게)
@@ -35,6 +37,10 @@
     * move 와 lift 는 동시에 켜지지 않는다. 대각선이면 더 많이 벗어난 축 하나만 이동한다.
     * 속도에는 state.speed (0~1) 를 쓴다. 데드존 경계에서 0 이고, SPEED_RAMP_S 보다 빠르게 올라가지 않는다.
       offset / offset_y 는 제한이 없는 원래 이동량이며 STOP 인 축에도 값이 들어 있다.
+
+  ── 게임 준비 신호 ──────────────────────────────────────────────
+    손을 편 채 좌우로 흔들면 (WAVE_WINDOW_S 안에 WAVE_STROKES 번 오가면) state.wave_start 에
+    흔들기를 시작한 시각이 들어간다. 흔들지 않으면 None.
 
   ── 로봇 제어 쪽에서 쓰는 법 ──────────────────────────────────────
     from gesture_input import GestureInput
@@ -100,6 +106,13 @@ MIRROR = True                  # 거울 모드 (사용자 기준 오른쪽 = 화
 # ── 제스처 판정 (손가락별 비율 = 손끝-손목 거리 / 둘째마디(PIP)-손목 거리) ──
 FOLDED_RATIO = 0.95            # 이보다 작으면 그 손가락은 '접힘'
 EXTENDED_RATIO = 1.15          # 이보다 크면 그 손가락은 '펴짐'
+SIGN_FOLDED_RATIO = 1.0        # 숫자 1 / 2 에서 나머지 손가락을 '접힘'으로 보는 기준 (인식이 안 되면 올린다)
+# 시작 신호 : 손 흔들기 (가운뎃손가락 끝의 좌우 움직임)
+WAVE_AMPLITUDE = 0.06          # 한 번 오가는 최소 거리 (화면 폭 대비). 잘 안 되면 내린다
+WAVE_STROKES = 3               # 방향을 바꿔 가며 이만큼 움직이면 흔들기 (오 - 왼 - 오)
+WAVE_WINDOW_S = 2.0            # 이 시간(초) 안에
+DEPTH_FRAMES = 4               # 1 / 2 가 연속 이만큼 보여야 앞뒤 이동 (손을 펴는 중의 순간 모양 방지)
+DEPTH_SPEED = 0.5              # 앞뒤 이동의 속도 비율 (0~1)
 STABLE_FRAMES = 4              # 같은 제스처가 연속 몇 프레임 나와야 확정할지 (오인식 방지)
 RELEASE_FRAMES = 2             # 주먹 → 보자기(놓기)는 반응이 빨라야 하므로 더 적게
 LOST_TIMEOUT_S = 0.5           # 손이 이 시간(초) 이상 안 보이면 gesture = NONE
@@ -157,6 +170,8 @@ class GestureState:
     armed: bool = False            # 이동 잠금이 풀렸는지
     arm_progress: float = 0.0      # 잠금 해제 진행도 0.0 ~ 1.0
     speed: float = 0.0             # 이동 속도 비율 0.0 ~ 1.0 (데드존 경계에서 0, 급히 올라가지 않음)
+    wave_start: float | None = None  # 손을 흔드는 중이면 흔들기를 시작한 시각 (게임 시작 신호)
+    depth: str = "STOP"            # 앞뒤 명령 : "STOP" / "FORWARD"(숫자 1) / "BACKWARD"(숫자 2)
 
 
 def ensure_model(path=MODEL_PATH):
@@ -169,6 +184,17 @@ def ensure_model(path=MODEL_PATH):
     urllib.request.urlretrieve(MODEL_URL, tmp)
     os.replace(tmp, path)
     return path
+
+
+def depth_sign(ratios):
+    """숫자 1 이면 FORWARD, 숫자 2 이면 BACKWARD, 그 밖에는 STOP"""
+    if len(ratios) != 4:
+        return "STOP"
+    if ratios[0] > EXTENDED_RATIO and max(ratios[1:]) < SIGN_FOLDED_RATIO:
+        return "FORWARD"
+    if min(ratios[:2]) > EXTENDED_RATIO and max(ratios[2:]) < SIGN_FOLDED_RATIO:
+        return "BACKWARD"
+    return "STOP"
 
 
 def classify_hand(world_landmarks):
@@ -190,6 +216,8 @@ def classify_hand(world_landmarks):
 
     if folded >= 3 and extended == 0:
         return "FIST", ratios
+    if depth_sign(ratios) != "STOP":                 # 숫자 1 / 2 는 주먹도 보자기도 아니다
+        return "UNKNOWN", ratios
     if extended >= 3 and folded == 0:
         return "OPEN", ratios
     return "UNKNOWN", ratios
@@ -270,6 +298,10 @@ class GestureTracker:
         self._hand_x = None
         self._hand_y = None
         self.lock()                     # 잠금 / 이동 상태 초기화
+        self._wave_x = None             # 흔들기 : 마지막 끝 위치, 방향, 방향을 바꾼 시각들
+        self._wave_dir = 0
+        self._wave_seen = 0.0
+        self._wave_strokes = []
 
         # 화면 표시용 정보
         self.landmarks = None
@@ -287,8 +319,11 @@ class GestureTracker:
         self._arm_origin = None
         self._arm_since = 0.0
         self._arm_progress = 0.0
-        self._move = self._lift = "STOP"
+        self._move = self._lift = self._depth = "STOP"
         self._speed = 0.0
+        self._depth_sign = "STOP"       # 확인 중인 1 / 2
+        self._depth_count = 0
+        self._reanchor = False
         self.anchor_x = self.anchor_y = None
 
     @property
@@ -338,7 +373,10 @@ class GestureTracker:
             self._hand_y = hy if self._hand_y is None else SMOOTHING * hy + (1 - SMOOTHING) * self._hand_y
             event = self._update_gesture(self.raw_gesture)
             shape_ok = self.raw_gesture == self._stable
-            self._check_unknown(now)
+            sign = depth_sign(self.ratios)
+            self._check_unknown(now, sign)
+            self._depth_count = self._depth_count + 1 if sign == self._depth_sign and sign != "STOP" else 1
+            self._depth_sign = sign
             if not self._armed:
                 self._update_arming(shape_ok, now)
         else:
@@ -353,9 +391,18 @@ class GestureTracker:
             if self._stable != "NONE" and now - self._last_seen > LOST_TIMEOUT_S:
                 self._stable = "NONE"
 
-        move = lift = "STOP"
+        move = lift = depth = "STOP"
         offset = offset_y = speed = 0.0
-        if self._armed and shape_ok:
+        ramp = min(dt, MAX_RAMP_DT) / SPEED_RAMP_S
+        if self._armed and self._depth_sign != "STOP" and self._depth_count >= DEPTH_FRAMES:
+            depth = self._depth_sign
+            speed = min(DEPTH_SPEED, (self._speed if depth == self._depth else 0.0) + ramp)
+            self._reanchor = True
+        elif self._armed and shape_ok:
+            if self._reanchor:                       # 앞뒤 이동 뒤에는 지금 손 위치를 새 기준점으로 (튀지 않게)
+                self._reanchor = False
+                if MOVE_REFERENCE == "anchor":
+                    self.anchor_x, self.anchor_y = self._hand_x, self._hand_y
             ref_x, ref_y = self.reference_point()
             dx = self._hand_x - ref_x
             dy = ref_y - self._hand_y                # 화면 y 는 아래로 갈수록 커지므로 뒤집어서 위가 +
@@ -365,8 +412,11 @@ class GestureTracker:
             if (move, lift) != (self._move, self._lift):
                 self._speed = 0.0                    # 방향이 바뀌면 속도는 0 부터 다시
             # 올라갈 때만 속도 변화를 제한하고, 줄거나 멈출 때는 바로 따른다
-            speed = min(target_speed(dx, dy, move, lift), self._speed + min(dt, MAX_RAMP_DT) / SPEED_RAMP_S)
-        self._move, self._lift, self._speed = move, lift, speed
+            speed = min(target_speed(dx, dy, move, lift), self._speed + ramp)
+        self._move, self._lift, self._depth, self._speed = move, lift, depth, speed
+
+        open_hand = hand and sum(r >= FOLDED_RATIO for r in self.ratios) >= 3
+        wave_start = self._update_wave(self.landmarks[12].x if open_hand else None, now)
 
         if event:
             self.last_event = event
@@ -387,7 +437,27 @@ class GestureTracker:
             armed=self._armed,
             arm_progress=self._arm_progress,
             speed=speed,
+            wave_start=wave_start,
+            depth=depth,
         )
+
+    def _update_wave(self, x, now):
+        """편 손의 좌우 위치 x (없으면 None) 로 흔들기를 판정. 흔드는 중이면 시작 시각, 아니면 None"""
+        if x is None:
+            if now - self._wave_seen > LOST_TIMEOUT_S:     # 잠깐 놓친 것은 이어서 센다
+                self._wave_x, self._wave_dir, self._wave_strokes = None, 0, []
+        else:
+            self._wave_seen = now
+            if self._wave_x is None:
+                self._wave_x = x
+            move = x - self._wave_x
+            if move * self._wave_dir > 0:                  # 같은 방향으로 더 가는 중
+                self._wave_x = x
+            elif abs(move) >= WAVE_AMPLITUDE:
+                self._wave_x, self._wave_dir = x, 1 if move > 0 else -1
+                self._wave_strokes.append(now)
+        self._wave_strokes = [t for t in self._wave_strokes if now - t <= WAVE_WINDOW_S]
+        return self._wave_strokes[-WAVE_STROKES] if len(self._wave_strokes) >= WAVE_STROKES else None
 
     def reference_point(self):
         """이동량을 재는 기준점 (x, y). MOVE_REFERENCE 설정에 따라 잠금이 풀린 위치 또는 화면 중앙"""
@@ -395,9 +465,9 @@ class GestureTracker:
             return self.anchor_x, self.anchor_y
         return 0.5, 0.5
 
-    def _check_unknown(self, now):
-        """애매한 손 모양이 오래 이어지면 잠근다. (잠깐이면 그동안만 정지)"""
-        if self.raw_gesture != "UNKNOWN":
+    def _check_unknown(self, now, sign="STOP"):
+        """애매한 손 모양이 오래 이어지면 잠근다. (잠깐이면 그동안만 정지) 숫자 1 / 2 는 제외"""
+        if self.raw_gesture != "UNKNOWN" or sign != "STOP":
             self._unknown_since = None
         elif self._unknown_since is None:
             self._unknown_since = now
@@ -565,7 +635,10 @@ def draw_status_bar(frame, tracker, state, items):
         cv2.rectangle(frame, (10, BAR_H - 9), (10 + (cell - 20) * n // need, BAR_H - 5),
                       GESTURE_COLORS[cand], -1)
     elif state.hand:
-        sub = _t(f"현재 모양: {GESTURE_KO.get(tracker.raw_gesture, '-')}", f"raw: {tracker.raw_gesture}")
+        sign = depth_sign(tracker.ratios)
+        shape = ("손 흔들기" if state.wave_start else {"FORWARD": "숫자 1", "BACKWARD": "숫자 2"}.get(sign)
+                 or GESTURE_KO.get(tracker.raw_gesture, '-'))
+        sub = _t(f"현재 모양: {shape}", f"raw: {'WAVE' if state.wave_start else tracker.raw_gesture}")
     else:
         sub = _t("손을 보여주세요", "show your hand")
     _add_text(items, sub, (12, 46), 13, (190, 190, 190))
@@ -580,7 +653,9 @@ def draw_status_bar(frame, tracker, state, items):
     x1, x2 = 3 * cell + 4, w - 4
     if state.armed:
         direction = state.move if state.move != "STOP" else state.lift
-        title = {"LEFT": _t("◀ 왼쪽", "< LEFT"), "RIGHT": _t("오른쪽 ▶", "RIGHT >"),
+        direction = direction if direction != "STOP" else state.depth
+        title = {"FORWARD": _t("앞으로 (1)", "FWD"), "BACKWARD": _t("뒤로 (2)", "BACK"),
+                 "LEFT": _t("◀ 왼쪽", "< LEFT"), "RIGHT": _t("오른쪽 ▶", "RIGHT >"),
                  "UP": _t("▲ 위", "^ UP"), "DOWN": _t("▼ 아래", "v DOWN")}.get(direction, _t("이동 가능", "READY"))
         sub = _t(f"속도 {state.speed:.2f}", f"speed {state.speed:.2f}")
     elif state.arm_progress > 0:
@@ -598,7 +673,7 @@ def draw_status_bar(frame, tracker, state, items):
 
 
 def _is_moving(state):
-    return state.move != "STOP" or state.lift != "STOP"
+    return state.move != "STOP" or state.lift != "STOP" or state.depth != "STOP"
 
 
 def draw_overlay(frame, tracker, state):
@@ -640,7 +715,7 @@ def draw_overlay(frame, tracker, state):
     hand_y = f"{state.hand_y:.2f}" if state.hand_y is not None else "-"
     ratio_text = " ".join(f"{r:.2f}" for r in tracker.ratios) if tracker.ratios else "-"
     _add_text(items, f"fps {state.fps:4.1f}   hand x {hand_x}  y {hand_y}", (8, h - 34), 13, (220, 220, 220))
-    _add_text(items, f"r [{ratio_text}]  FIST<{FOLDED_RATIO} OPEN>{EXTENDED_RATIO}", (8, h - 14), 12, (170, 170, 170))
+    _add_text(items, f"r [{ratio_text}]  F<{FOLDED_RATIO} O>{EXTENDED_RATIO}", (8, h - 14), 12, (170, 170, 170))
     _add_text(items, _t("q / ESC : 종료", "q / ESC : quit"), (w - 110, h - 14), 13, (200, 200, 200))
 
     # 이벤트 표시 (1초 동안 화면 가운데)
@@ -842,10 +917,10 @@ def main():
             if event:
                 print(f"  [EVENT] {event}")
             st = gi.get_state()
-            now = (st.armed, st.gesture, st.move, st.lift)
+            now = (st.armed, st.gesture, st.move, st.lift, st.depth)
             if now != last:
                 print(f"{'ACTIVE' if st.armed else 'LOCKED'}  gesture={st.gesture:5s}  move={st.move:5s}  "
-                      f"lift={st.lift:4s}  offset={st.offset:+.2f}  offset_y={st.offset_y:+.2f}")
+                      f"lift={st.lift:4s}  depth={st.depth:8s}  offset={st.offset:+.2f}  offset_y={st.offset_y:+.2f}")
                 last = now
     except KeyboardInterrupt:
         pass

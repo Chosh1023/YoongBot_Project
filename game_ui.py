@@ -2,7 +2,8 @@
 협동로봇실습 - 공 넣기 게임 UI  (사람 vs 사람, 3단계)
 
   진행 순서 : A 1단계 -> B 1단계 -> A 2단계 -> B 2단계 -> A 3단계 -> B 3단계
-  관리자는 공 넣기 성공을 보고 직접 +1 점을 주고, '다음 턴' 버튼으로 차례를 넘긴다.
+  '게임 시작' -> 참가자가 손 흔들기 -> 조종 (제한 시간 없음)
+  -> 관리자가 +1 점수를 준 뒤 '다음 플레이어' -> 다음 참가자가 손 흔들기 -> ...
 
   실행 방법 2가지
     1) 단독 실행        python game_ui.py
@@ -27,9 +28,10 @@
                (opencv / mediapipe 가 없으면 카메라만 꺼지고 나머지는 동작)
 
   손 제스처 로봇 조종 (teleop.py)
-    - robot_server.py 에 접속한 뒤 '게임 시작' (관리자 모드 불필요). 손 인식 카메라가 꺼져 있으면 함께 켠다.
+    - robot_server.py 에 접속한 뒤 '게임 시작' (관리자 모드 불필요). 참가자가 손을 흔들면 시작한다.
     - 조종 중에는 이 UI 가 gi.get_event() 큐를 읽어 로봇으로 보낸다.
-    - 턴 변경 / 카메라 끄기 / Esc / 창 닫기 때 조종을 멈춘다. 다음 참가자는 '게임 시작'을 다시 누른다.
+    - 턴 변경 / 정지 버튼 / 카메라 끄기 / Esc / 창 닫기 때 조종을 멈춘다.
+    - 라운드별 로봇 속도는 아래 STAGE_ROBOT_RATE.
 
 INTEGRATION (client.py 에 붙이는 방법)
     # 1) 맨 위 import
@@ -59,7 +61,8 @@ from PyQt6.QtWidgets import (
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from teleop import PERIOD_S as TELEOP_PERIOD_S, Teleop
+from teleop import PERIOD_S as TELEOP_PERIOD_S, STALE_S, Teleop
+from turn_flow import TurnFlow
 
 # ---------------------------------------------------------
 # server.py / client.py 와 반드시 같아야 하는 값
@@ -73,6 +76,9 @@ ACCESS_KEY = "KW_QUIZ3_CHANGE_ME"       # server.py / client.py / DRL 의 ACCESS
 # ---------------------------------------------------------
 PLAYERS = ("A", "B")
 STAGES = 3
+# 라운드(단계)별 설정. 컨베이어 속도에 맞춰 조절한다
+STAGE_ROBOT_RATE = (0.7, 0.85, 1.0)     # 로봇 조종 속도 비율 0.1~1.0 (최고 속도는 dart_studio.py 가 정한다)
+HANDOVER_S = 3.0                        # 교대 직후 이 시간 동안은 손 흔들기를 받지 않는다
 ADMIN_PIN = ""              # 비워 두면 비밀번호 없이 관리자 모드. 예: "1234"
 # 로봇 담당자와 정한 서버 명령 (server.py on_ui 가 아는 명령이어야 한다).
 #   지금 server.py 가 받는 명령 : START,1  START,2  START,5A  START,5B
@@ -353,7 +359,8 @@ class CameraWorker(QThread):
 
 
 GESTURE_KO = {"FIST": "주먹", "OPEN": "보자기", "NONE": "-"}
-DIRECTION_KO = {"LEFT": "◀ 왼쪽", "RIGHT": "오른쪽 ▶", "UP": "▲ 위", "DOWN": "▼ 아래"}
+DIRECTION_KO = {"LEFT": "◀ 왼쪽", "RIGHT": "오른쪽 ▶", "UP": "▲ 위", "DOWN": "▼ 아래",
+                "FORWARD": "앞으로 (1)", "BACKWARD": "뒤로 (2)"}
 
 
 def gesture_text(st):
@@ -364,7 +371,7 @@ def gesture_text(st):
     if not st.armed:
         lock = f"준비 {int(st.arm_progress * 100)}%" if st.arm_progress > 0 else "잠금 (손을 1초 가만히)"
         return f"{shape} · {lock}"
-    direction = st.move if st.move != "STOP" else st.lift
+    direction = next((d for d in (st.move, st.lift, st.depth) if d != "STOP"), "STOP")
     if direction in DIRECTION_KO:
         return f"{shape} · {DIRECTION_KO[direction]} (속도 {st.speed:.2f})"
     return f"{shape} · 이동 가능"
@@ -450,7 +457,7 @@ class GestureWorker(QThread):
                         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                         h, w, _ = rgb.shape
                         self.frame_ready.emit(QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy())
-                    desc = (st.hand, st.gesture, st.armed, st.move, st.lift,
+                    desc = (st.hand, st.gesture, st.armed, st.move, st.lift, st.depth,
                             round(st.arm_progress, 1), round(st.speed, 2))
                     if desc != last_desc:
                         last_desc = desc
@@ -679,16 +686,21 @@ class TurnBanner(QLabel):
         self.setMinimumHeight(int(96 * scale))
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
-    def render_state(self, game):
+    def render_state(self, game, status=""):
         if game.finished:
             color, text = "#1F7A3E", "게임 종료 · " + game.result_text()
         else:
             color = PLAYER_COLOR.get(game.player, "#444")
             text = f"{game.stage}단계  ·  {game.names[game.player]} 차례"
+            if status:
+                text += f"<br><small>{status}</small>"
+        if text == self.text() and color == getattr(self, "color", None):
+            return
+        self.color = color
         self.setText(text)
         self.setStyleSheet(
             f"background:{color}; color:white; border-radius:{int(12 * self.scale)}px;"
-            f"font-size:{int(34 * self.scale)}px; font-weight:700; padding:{int(14 * self.scale)}px;"
+            f"font-size:{int(34 * self.scale)}px; font-weight:700; padding:{int(10 * self.scale)}px;"
         )
 
 
@@ -809,7 +821,10 @@ class GamePanel(QWidget):
         self.teleop_timer = QTimer(self)
         self.teleop_timer.setInterval(int(TELEOP_PERIOD_S * 1000))
         self.teleop_timer.timeout.connect(self._teleop_tick)
-        self.start_pending = False          # '게임 시작'을 눌렀고 카메라가 켜지기를 기다리는 중
+        self.flow = TurnFlow()
+        self.flow_timer = QTimer(self)
+        self.flow_timer.setInterval(100)
+        self.flow_timer.timeout.connect(self._flow_tick)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(12, 12, 12, 12)
@@ -860,6 +875,12 @@ class GamePanel(QWidget):
         self.btn_teleop.setFocusPolicy(Qt.FocusPolicy.NoFocus)      # 키보드 입력으로 로봇이 시작되지 않게
         self.btn_teleop.clicked.connect(self.toggle_teleop)
         side.addWidget(self.btn_teleop)
+        self.btn_stop = QPushButton("■ 정지  (Esc)")          # 조종 중에만 보인다
+        self.btn_stop.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_stop.setStyleSheet("color:#C0392B; border:2px solid #C0392B; font-weight:700; padding:8px;")
+        self.btn_stop.clicked.connect(lambda _=False: self.stop_teleop("조종 정지"))
+        self.btn_stop.hide()
+        side.addWidget(self.btn_stop)
         self.lbl_teleop = QLabel()
         self.lbl_teleop.setWordWrap(True)
         self.lbl_teleop.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -947,6 +968,7 @@ class GamePanel(QWidget):
         """)
         self.log("게임 준비 완료")
         self.refresh()
+        self.flow_timer.start()
         if CAMERA_AUTOSTART:
             self.camera.start()
 
@@ -980,8 +1002,10 @@ class GamePanel(QWidget):
             self.log("로봇 조종 · " + self.robot_text + "".join(f" ({reason})" for reason in parts[2:]))
             if not self.teleop.active:
                 self.teleop_timer.stop()
+                if self.flow.phase == "play":       # 로봇이 거부했거나 스스로 멈춤
+                    self.flow.stop()
         elif event == "LIMIT" and len(parts) >= 2:
-            self.log(f"이동 범위 끝: {DIRECTION_KO.get(parts[1], parts[1])}")
+            self.log(f"더 갈 수 없음 (최소 높이 / 팔 길이): {DIRECTION_KO.get(parts[1], parts[1])}")
         elif event in ("GRIPPER_ON", "GRIPPER_OFF"):
             self.log("그리퍼 " + ("닫힘" if event == "GRIPPER_ON" else "열림"))
         elif event == "STATE" and len(parts) >= 2:
@@ -1017,45 +1041,67 @@ class GamePanel(QWidget):
                     and self.camera.running and gi is not None and gi.running)
 
     def toggle_teleop(self):
-        if self.teleop.active or self.start_pending:
+        """큰 버튼 : 게임 시작 / 준비 취소 / 다음 플레이어"""
+        if self.flow.phase == "play":
+            self.next_turn()
+        elif self.flow.phase == "ready":
             self.stop_teleop("조종 정지")
-        elif self.can_teleop():
-            self._begin_teleop()
-        elif not self.teleop_block_reason():            # 손 인식 카메라부터 켠다
+        elif not self.teleop_block_reason():
+            self._wait_ready()
+
+    def _wait_ready(self, delay=0.0):
+        """손 인식 카메라를 켜고 참가자의 손 흔들기를 기다린다"""
+        if not isinstance(self.camera.worker, GestureWorker):       # 꺼져 있거나 다른 영상 소스
             source = self.camera.source.currentText().strip()
             self.camera.start(source if parse_gesture_source(source) is not None else "gesture")
-            self.start_pending = True
-            self.log("손 인식 카메라를 켭니다")
-            self.update_teleop_button()
+        self.flow.wait_ready(time.monotonic(), delay)
+        g = self.game
+        self.log(f"{g.stage}단계 {g.names[g.player]} 준비 - 손을 흔들면 시작합니다")
+        self.refresh()
 
     def _begin_teleop(self):
-        self.start_pending = False
-        if self.teleop.start(self.camera.gesture):
+        g = self.game
+        if self.teleop.start(self.camera.gesture, STAGE_ROBOT_RATE[g.stage - 1]):
+            self.flow.start_play()
             self.teleop_timer.start()
-            g = self.game
             self.log(f"게임 시작 - {g.stage}단계 {g.names[g.player]} · 로봇이 시작 위치로 이동합니다")
+        else:
+            self.flow.stop()
+        self.refresh()
+
+    def _flow_tick(self):
+        now = time.monotonic()
+        if self.flow.phase == "ready":
+            gi = self.camera.gesture
+            if gi is not None and gi.running and not self.teleop_block_reason():
+                st = gi.get_state()
+                if now - st.timestamp <= STALE_S and self.flow.update_ready(st.wave_start):
+                    self._begin_teleop()
+        else:
+            return
         self.update_teleop_button()
+        self.update_status()
 
     def _on_camera_state(self, _running):
-        if self.start_pending:
-            if self.can_teleop():
-                self._begin_teleop()
-            elif self.camera.worker is None:            # 열기 실패 / 사용자가 카메라를 끔
-                self.stop_teleop("카메라를 켜지 못해 게임을 시작하지 않았습니다")
+        if self.flow.phase == "ready" and self.camera.worker is None:       # 열기 실패 / 카메라를 끔
+            self.stop_teleop("카메라를 켜지 못해 게임을 시작하지 않았습니다")
         self.update_teleop_button()
 
-    def stop_teleop(self, reason=""):
-        if not (self.teleop.active or self.start_pending):
-            return
-        self.start_pending = False
+    def _stop_robot(self):
         if self.teleop.active:
             self.teleop.stop()
             self.teleop_timer.stop()
             if self.camera.gesture is not None:
                 self.camera.gesture.lock()
+
+    def stop_teleop(self, reason=""):
+        if not (self.teleop.active or self.flow.phase in ("ready", "play")):
+            return
+        self._stop_robot()
+        self.flow.stop()
         if reason:
             self.log(reason)
-        self.update_teleop_button()
+        self.refresh()
 
     def _teleop_tick(self):
         gi = self.camera.gesture
@@ -1065,25 +1111,47 @@ class GamePanel(QWidget):
         self.teleop.tick(gi)
 
     def update_teleop_button(self):
-        g = self.game
-        running = self.teleop.active or self.start_pending
+        g, flow = self.game, self.flow
         reason = self.teleop_block_reason()
-        if self.start_pending:
-            label, hint = "■ 취소  (Esc)", "손 인식 카메라를 켜고 있습니다"
-        elif self.teleop.active:
-            label = "■ 정지  (Esc)"
-            hint = ("손을 1초 가만히 둔 뒤 움직이세요" if self.teleop.ready
+        enabled, running = True, flow.phase == "ready"
+        self.btn_stop.setVisible(flow.phase == "play")
+        if flow.phase == "ready":
+            label, hint = "■ 취소  (Esc)", "참가자가 손을 펴고 좌우로 흔들어 주세요"
+        elif flow.phase == "play":
+            label = "결과 보기 ▶" if g.turn + 1 >= g.total_turns else "다음 플레이어 ▶"
+            hint = ("손을 1초 가만히 둔 뒤 움직이세요. 점수(+1)를 준 뒤 넘기세요" if self.teleop.ready
                     else "로봇이 움직이는 중입니다. 기다려 주세요")
         else:
-            label = "▶ 게임 시작" + ("" if g.finished else f"  ·  {g.names[g.player]}")
-            hint = reason or "누르면 로봇이 시작 위치로 이동합니다"
+            label = "▶ 게임 시작" if g.finished else f"▶ 게임 시작  ·  {g.names[g.player]}"
+            enabled = not reason
+            hint = reason or "누른 뒤 참가자가 손을 흔들면 시작합니다"
         self.btn_teleop.setText(label)
-        self.btn_teleop.setEnabled(running or not reason)
+        self.btn_teleop.setEnabled(enabled)
         self.lbl_teleop.setText(hint)
         if self.btn_teleop.property("running") != running:
             self.btn_teleop.setProperty("running", running)
             self.btn_teleop.style().unpolish(self.btn_teleop)
             self.btn_teleop.style().polish(self.btn_teleop)
+
+    def status_line(self):
+        """배너 둘째 줄과 카메라 화면에 보여 줄 (긴 문구, 짧은 문구)"""
+        flow = self.flow
+        if self.game.finished:
+            return "", ""
+        if flow.phase == "ready":
+            wait = flow.handover_left(time.monotonic())
+            if wait > 0:
+                return f"교대해 주세요 · {math.ceil(wait)}초 뒤 손 흔들기", "교대"
+            return "손을 흔들어 주세요", "손 흔들기"
+        if flow.phase == "play":
+            return "조종 중", "조종 중"
+        return "", ""
+
+    def update_status(self):
+        long_text, _ = self.status_line()
+        for banner in [self.banner] + ([self.spectator.banner] if self.spectator else []):
+            banner.render_state(self.game, long_text)
+        self.update_overlay()
 
     # ---------- 관리자 동작 ----------
     def toggle_admin(self):
@@ -1108,26 +1176,35 @@ class GamePanel(QWidget):
                      f"(단계 {self.game.scores[p][s - 1]}점 / 합계 {self.game.total(p)}점)")
             self.refresh()
 
+    def _new_turn(self):
+        self.flow.reset()
+
     def next_turn(self):
+        in_match = self.flow.phase != "idle"
         if not self.game.next_turn():
             return
         self.stop_teleop("턴이 바뀌어 조종 정지")
+        self._new_turn()
         if self.game.finished:
             self.log("게임 종료 - " + self.game.result_text())
             self.save_result()
         else:
             self.log(f"턴 변경 -> {self.game.stage}단계 {self.game.names[self.game.player]}")
+            if in_match and not self.teleop_block_reason():     # 진행 중이었으면 다음 참가자의 손 흔들기를 기다린다
+                self._wait_ready(HANDOVER_S)
         self.refresh()
 
     def prev_turn(self):
         if self.game.prev_turn():
             self.stop_teleop("턴이 바뀌어 조종 정지")
+            self._new_turn()
             self.log(f"턴 되돌림 -> {self.game.stage}단계 {self.game.names[self.game.player]}")
             self.refresh()
 
     def jump_turn(self, index):
         if self.admin and self.game.set_turn(index):
             self.stop_teleop("턴이 바뀌어 조종 정지")
+            self._new_turn()
             self.log(f"턴 지정 -> {self.game.stage}단계 {self.game.names[self.game.player]}")
             self.refresh()
 
@@ -1143,6 +1220,7 @@ class GamePanel(QWidget):
             return
         self.stop_teleop("새 게임이라 조종 정지")
         self.game.reset()
+        self._new_turn()
         self.log("새 게임 시작")
         self.refresh()
 
@@ -1181,7 +1259,7 @@ class GamePanel(QWidget):
             self.camera.frame_ready.connect(self.spectator.video.set_image)
             self.camera.camera_state.connect(lambda on: on or self.spectator.video.clear("카메라 꺼짐"))
         self.spectator.refresh()
-        self.update_overlay()
+        self.update_status()
         self.spectator.show()
         self.spectator.raise_()
 
@@ -1189,6 +1267,9 @@ class GamePanel(QWidget):
         """카메라 화면 왼쪽 위에 '지금 조작하는 플레이어' 표시"""
         g = self.game
         text = "" if g.finished else f"{g.stage}단계 · {g.names[g.player]}"
+        short = self.status_line()[1]
+        if short:
+            text += f" · {short}"
         y = 0.15 if isinstance(self.camera.worker, GestureWorker) else 0.0   # gesture_input 상태 바(66/480) 피하기
         views = [self.camera.view] + ([self.spectator.video] if self.spectator else [])
         for v in views:
@@ -1197,6 +1278,7 @@ class GamePanel(QWidget):
 
     def shutdown(self):
         """창을 닫을 때 호출 (조종 / 카메라 스레드 정지)"""
+        self.flow_timer.stop()
         self.stop_teleop()
         self.camera.stop()
         if self.spectator:
@@ -1207,7 +1289,6 @@ class GamePanel(QWidget):
 
     def refresh(self):
         g = self.game
-        self.banner.render_state(g)
         self.strip.refresh(self.admin)
         self.board.refresh()
         self.admin_box.setVisible(self.admin)
@@ -1229,7 +1310,7 @@ class GamePanel(QWidget):
         robot = ("연결 · " + self.robot_text) if self.robot_ok else "미연결"
         self.lbl_robot.setText(dot(self.robot_ok, "로봇 " + robot) + "   ")
         self.update_teleop_button()
-        self.update_overlay()
+        self.update_status()
         self.changed.emit()
 
 
@@ -1260,7 +1341,6 @@ class SpectatorWindow(QWidget):
         body.addLayout(right, 2)
 
     def refresh(self):
-        self.banner.render_state(self.game)
         self.board.refresh()
 
     def keyPressEvent(self, event):

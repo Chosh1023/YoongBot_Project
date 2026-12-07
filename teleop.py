@@ -18,10 +18,11 @@ class Teleop:
         self.need_neutral = True    # 손이 정지 위치로 돌아와야 이동 명령을 보낸다
         self.last_direction = "STOP"
 
-    def start(self, gi):
+    def start(self, gi, rate=1.0):
+        """rate : 이번 판의 조종 속도 비율 0.1~1.0 (라운드별 차등)"""
         gi.clear_events()           # 조종 전에 쌓인 GRIP / UNGRIP 은 버린다
         gi.lock()                   # 손을 다시 1초 가만히 둬야 움직인다
-        if not self.send("TELEOP,ON"):
+        if not (self.send(f"RATE,{rate:.2f}") and self.send("TELEOP,ON")):
             return False
         self.active, self.ready, self.need_neutral = True, False, True
         return True
@@ -58,7 +59,7 @@ class Teleop:
         if self.ready and now - state.timestamp <= STALE_S:
             for event in events:
                 self.send(event)
-            wanted = state.move if state.move != "STOP" else state.lift
+            wanted = next((d for d in (state.move, state.lift, state.depth) if d != "STOP"), "STOP")
             if wanted == "STOP":
                 self.need_neutral = False
             elif not self.need_neutral:
