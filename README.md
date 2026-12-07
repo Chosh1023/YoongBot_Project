@@ -108,7 +108,7 @@ ACTIVE  gesture=FIST   move=STOP   lift=STOP  offset=+0.00  offset_y=+0.00
 ### 로봇을 움직이기 전에 (`dart_studio.py` 위쪽 설정)
 
 1. `SERVER_IP`를 `robot_server.py`를 실행하는 PC의 IP로 바꿉니다.
-2. `START_POS`를 실측해서 바꿉니다. 로봇팔이 닿는 끝에서는 오류 없이 멈춥니다(`ARM_REACH`). 아래로는 TCP 높이 70 mm(`FLOOR_Z`)에서 멈춥니다. **이동 범위 제한은 지금 꺼져 있습니다**(`USE_LIMITS = False`). 켜려면 `True`로 바꾸고 `X_MIN` ~ `Z_MAX`를 실측합니다.
+2. `START_POS`를 실측해서 바꿉니다. 로봇팔이 닿는 끝에서는 오류 없이 멈춥니다(`ARM_REACH`). 아래로는 TCP 높이 70 mm(`FLOOR_Z`)에서 멈춥니다. 그리퍼 손가락 방향은 `TOOL_ANGLE`(기본 90°)로 정합니다. **이동 범위 제한은 지금 꺼져 있습니다**(`USE_LIMITS = False`). 켜려면 `True`로 바꾸고 `X_MIN` ~ `Z_MAX`를 실측합니다.
 3. 자동 집기를 쓰려면 `PICK_POS`를 실측하고 `USE_AUTO_PICK = True`로 바꿉니다.
 4. DART Studio 가상 모드에서 방향과 정지를 확인한 뒤 `ENABLE_MOTION_AFTER_VALIDATION = True`로 바꿉니다.
 
