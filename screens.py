@@ -39,8 +39,8 @@ def crop_face(image):
     return image.copy(r)
 
 
-def make_avatar(image, size, color="#888888", ring=None):
-    """동그란 프로필 사진 (사진이 없으면 물음표). 투명 배경 QImage"""
+def make_avatar(image, size, color="#888888", ring=None, placeholder="?"):
+    """동그란 프로필 사진 (사진이 없으면 placeholder 글자). 투명 배경 QImage"""
     ring = ring if ring is not None else max(3, size // 22)
     out = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
     out.fill(Qt.GlobalColor.transparent)
@@ -59,13 +59,16 @@ def make_avatar(image, size, color="#888888", ring=None):
                                         Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                                         Qt.TransformationMode.SmoothTransformation))
     else:
-        p.fillRect(inner, QColor("#E9ECF2"))
+        bg = QColor(color)
+        bg.setAlpha(38)
+        p.fillRect(inner, QColor("white"))
+        p.fillRect(inner, bg)
         p.setPen(QColor(color))
         f = QFont("Malgun Gothic")
         f.setPixelSize(int(size * 0.45))
         f.setBold(True)
         p.setFont(f)
-        p.drawText(inner, Qt.AlignmentFlag.AlignCenter, "?")
+        p.drawText(inner, Qt.AlignmentFlag.AlignCenter, placeholder)
     p.end()
     return out
 

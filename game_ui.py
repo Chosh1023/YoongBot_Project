@@ -9,14 +9,15 @@ from datetime import datetime
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QObject, QRectF, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPalette, QShortcut
+from PyQt6.QtGui import QColor, QFont, QImage, QKeySequence, QPainter, QPainterPath, QPalette, QPixmap, QShortcut
 from PyQt6.QtNetwork import QAbstractSocket, QTcpSocket
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
+    QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from bgm import GameSound
+from hud import GOLD as HUD_GOLD, HudBar, StageOverlay
 from screens import LobbyScreen, ResultScreen, TitleScreen, make_avatar
 from teleop import PERIOD_S as TELEOP_PERIOD_S, STALE_S, Teleop
 from game_state import GameState
@@ -58,6 +59,8 @@ RESULT_DELAY_MS = 1500                      # 게임이 끝나고 결과 화면�
 
 PLAYER_COLOR = {"A": "#2F6FED", "B": "#E8590C"}
 PLAYER_SOFT = {"A": "#E7EEFD", "B": "#FDEEE4"}
+PLAYER_LIGHT = {"A": "#7AA7FF", "B": "#FF9A5C"}      # 어두운 배경 위 글자 / 테두리용 밝은 색
+BG_GRADIENT = "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #141A33, stop:1 #2B1846)"
 
 
 # =========================================================
@@ -368,6 +371,7 @@ class VideoView(QWidget):
         self.placeholder = placeholder
         self.overlay = ""
         self.overlay_y = 0.0                    # 영상 높이 대비 위치 (손 인식 화면은 위쪽 상태 바 아래로 내린다)
+        self.hud = None                         # hud.StageOverlay (네온 테두리 / 안내 / 큰 글자 연출)
         self.setMinimumSize(320, 240)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -383,12 +387,18 @@ class VideoView(QWidget):
 
     def paintEvent(self, _event):
         p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.fillRect(self.rect(), QColor("#1E2329"))
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(self.rect()), 18, 18)
+        p.setClipPath(clip)
+        p.fillRect(self.rect(), QColor("#0D1020"))
         if self.image is None or self.image.isNull():
             p.setPen(QColor("#9AA3AD"))
             f = p.font(); f.setPointSize(13); p.setFont(f)
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.placeholder)
+            if self.hud:
+                self.hud.paint(p, QRectF(self.rect()), self.rect())
             return
         iw, ih = self.image.width(), self.image.height()
         s = min(self.width() / iw, self.height() / ih)
@@ -403,6 +413,8 @@ class VideoView(QWidget):
             p.fillRect(r, QColor(0, 0, 0, 150))
             p.setPen(QColor("white"))
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, self.overlay)
+        if self.hud:
+            self.hud.paint(p, target, self.rect())
 
 
 class CameraPanel(QGroupBox):
@@ -420,7 +432,9 @@ class CameraPanel(QGroupBox):
         lay.setSpacing(8)
         self.view = VideoView()
         lay.addWidget(self.view, 1)
-        row = QHBoxLayout()
+        self.controls = QWidget()                   # 소스 / 반전 / 켜기 (게임 화면에서는 ⚙ 설정을 열 때만 보인다)
+        row = QHBoxLayout(self.controls)
+        row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(QLabel("소스"))
         self.source = QComboBox()
         self.source.setEditable(True)
@@ -438,12 +452,12 @@ class CameraPanel(QGroupBox):
         self.btn_toggle = QPushButton("카메라 켜기")
         self.btn_toggle.clicked.connect(self.toggle)
         row.addWidget(self.btn_toggle)
-        lay.addLayout(row)
+        lay.addWidget(self.controls)
         self.lbl_gesture = QLabel()
-        self.lbl_gesture.setStyleSheet("font-size:15px; font-weight:600; color:#222;")
+        self.lbl_gesture.setStyleSheet("font-size:15px; font-weight:700; color:#E6E8F0;")
         lay.addWidget(self.lbl_gesture)
         self.lbl_status = QLabel()
-        self.lbl_status.setStyleSheet("color:#666; font-size:12px;")
+        self.lbl_status.setStyleSheet("color:#8A90A6; font-size:12px;")
         lay.addWidget(self.lbl_status)
         self.gesture_state = None
         self.fps = 0.0
@@ -568,7 +582,7 @@ class TurnBanner(QLabel):
 
     def render_state(self, game, status=""):
         if game.finished:
-            color, text = "#1F7A3E", "게임 종료 · " + game.result_text()
+            color, text = GOLD, "🏆  게임 종료 · " + game.result_text()
         else:
             color = PLAYER_COLOR.get(game.player, "#444")
             text = f"{game.stage}단계  ·  {game.names[game.player]} 차례"
@@ -582,49 +596,172 @@ class TurnBanner(QLabel):
             return
         self.color = color
         self.setText(text)
+        dark = QColor(color).darker(150).name()
+        fg = "#1B1B1B" if game.finished else "white"
         self.setStyleSheet(
-            f"background:{color}; color:white; border-radius:{int(12 * self.scale)}px;"
-            f"font-size:{int(34 * self.scale)}px; font-weight:700; padding:{int(10 * self.scale)}px;"
+            f"background:qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {dark}, stop:0.5 {color}, stop:1 {dark});"
+            f"color:{fg}; border-radius:{int(18 * self.scale)}px;"
+            f"font-size:{int(34 * self.scale)}px; font-weight:800; padding:{int(10 * self.scale)}px;"
         )
 
 
+LEVEL_SPEED = (500, 900, 1300)              # 단계별 컨베이어 속도 (STEP/s, 표시용)
+GOLD = "#FFC83D"
+
+
+def rgba(color, alpha):
+    c = QColor(color)
+    return f"rgba({c.red()},{c.green()},{c.blue()},{alpha})"
+
+
+class ScoreCard(QFrame):
+    """플레이어 한 명 : 사진 · 이름 · 상태 / 큰 점수 / 단계 3칸 진행 막대"""
+
+    def __init__(self, player, stages, scale=1.0, parent=None):
+        super().__init__(parent)
+        self.player, self.scale = player, scale
+        self.setObjectName("scoreCard")
+        self._avatar_key = None
+        s = lambda v: int(v * scale)
+        col = QVBoxLayout(self)
+        col.setContentsMargins(s(16), s(14), s(16), s(16))
+        col.setSpacing(s(12))
+        top = QHBoxLayout()
+        top.setSpacing(s(12))
+        self.avatar = QLabel()
+        self.avatar.setFixedSize(s(52), s(52))
+        top.addWidget(self.avatar)
+        info = QVBoxLayout()
+        info.setSpacing(s(2))
+        self.name = QLabel()
+        self.name.setStyleSheet(f"font-size:{s(19)}px; font-weight:800; color:white; background:transparent;")
+        self.caption = QLabel()
+        info.addWidget(self.name)
+        info.addWidget(self.caption)
+        top.addLayout(info, 1)
+        self.score = QLabel()
+        self.score.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        top.addWidget(self.score)
+        col.addLayout(top)
+        bar = QHBoxLayout()
+        bar.setSpacing(s(6))
+        self.steps = []
+        for i in range(stages):
+            lab = QLabel()
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lab.setFixedHeight(s(32))
+            bar.addWidget(lab, 1)
+            self.steps.append(lab)
+        col.addLayout(bar)
+
+    def render(self, g):
+        p, s = self.player, lambda v: int(v * self.scale)
+        color = PLAYER_COLOR.get(p, "#555")
+        light = PLAYER_LIGHT.get(p, "#CCCCCC")
+        current = p == g.player and not g.finished
+        winner = p == g.winner
+        accent = GOLD if winner else light
+
+        photo = getattr(g, "photos", {}).get(p)
+        key = (id(photo), g.names[p], accent)
+        if key != self._avatar_key:                 # 사진 / 이름이 바뀔 때만 다시 그린다
+            self._avatar_key = key
+            img = make_avatar(photo, s(52) * 2, accent, placeholder=g.names[p][:1] or p)
+            self.avatar.setPixmap(QPixmap.fromImage(img).scaled(
+                s(52), s(52), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+
+        self.name.setText(g.names[p])
+        level = g.level(p)
+        if winner:
+            cap, cap_color = "🏆 우승!", GOLD
+        elif current:
+            cap, cap_color = f"● 지금 차례 · {level}단계", light
+        else:
+            cap, cap_color = f"다음 {level}단계 · {LEVEL_SPEED[level - 1]} STEP/s", "#8A90A6"
+        self.caption.setText(cap)
+        self.caption.setStyleSheet(f"font-size:{s(13)}px; font-weight:700; color:{cap_color}; background:transparent;")
+        self.score.setText(f"<span style='font-size:{s(36)}px; font-weight:900; color:{accent};'>{g.total(p)}</span>"
+                           f"<span style='font-size:{s(16)}px; font-weight:700; color:#6B7186;'> / {g.stages}</span>")
+        self.score.setStyleSheet("background:transparent;")
+
+        for i, lab in enumerate(self.steps):
+            n = i + 1
+            if g.scores[p][i]:                       # 통과
+                text, style = f"✓ {n}단계", f"background:{GOLD if winner else color}; color:{'#1B1B1B' if winner else 'white'}; border:none;"
+            elif n == level and not winner and not g.finished:   # 도전 중
+                text, style = f"▶ {n}단계", f"background:{rgba(color, 0.15)}; color:{light}; border:2px solid {light};"
+            else:                                    # 아직
+                text, style = f"{n}단계", "background:rgba(255,255,255,0.06); color:#5D6378; border:none;"
+            lab.setText(text)
+            lab.setStyleSheet(style + f"border-radius:{s(9)}px; font-size:{s(13)}px; font-weight:800;")
+
+        if winner:
+            frame = f"background:{rgba(GOLD, 0.14)}; border:2px solid {GOLD};"
+        elif current:
+            frame = f"background:{rgba(color, 0.20)}; border:2px solid {light};"
+        else:
+            frame = "background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.10);"
+        self.setStyleSheet(f"QFrame#scoreCard {{ {frame} border-radius:{s(16)}px; }}")
+
+
 class ScoreBoard(QWidget):
+    """플레이어 카드 나란히"""
+
     def __init__(self, game, scale=1.0, parent=None):
         super().__init__(parent)
         self.game, self.scale = game, scale
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.cards, self.labels = {}, {}
+        layout.setSpacing(int(10 * scale))
+        self.cards = {}
         for p in game.players:
-            card = QGroupBox()
-            card.setObjectName('playerCard' + p)
-            col = QVBoxLayout(card)
-            col.setContentsMargins(12, 12, 12, 12)
-            labels = [QLabel() for _ in range(6)]
-            for i, lab in enumerate(labels):
-                lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                lab.setStyleSheet(f'font-size:{int(([22,32,19,15,15,15][i])*scale)}px; font-weight:700;')
-                col.addWidget(lab)
-            layout.addWidget(card, 1)
-            self.cards[p], self.labels[p] = card, labels
+            self.cards[p] = ScoreCard(p, game.stages, scale)
+            layout.addWidget(self.cards[p], 1)
 
     def refresh(self):
-        g = self.game
-        for p in g.players:
-            color = PLAYER_COLOR[p]
-            current = p == g.player and not g.finished
-            winner = p == g.winner
-            self.cards[p].setStyleSheet(f'QGroupBox#playerCard{p} {{ background:white; border:{3 if current or winner else 1}px solid {color if current or winner else "#d0d5dd"}; border-radius:12px; margin-top:0px; }}')
-            labs = self.labels[p]
-            url = getattr(g, 'photo_urls', {}).get(p)
-            size = int(44 * self.scale)
-            photo = f"<img src='{url}' width={size} height={size} style='vertical-align:middle'>&nbsp;" if url else ''
-            labs[0].setText(photo + g.names[p] + ('  ◀' if current else ''))
-            labs[1].setText(f'{g.total(p)} / {g.stages}')
-            labs[2].setText('WIN' if winner else f'LEVEL {g.level(p)} · {(500,900,1300)[g.level(p)-1]} STEP/s')
-            for i in range(g.stages):
-                status = '✓ 통과' if g.scores[p][i] else ('● 현재 단계' if i+1 == g.level(p) and not winner else '— 대기')
-                labs[i+3].setText(f'{i+1}단계  {status}')
+        for card in self.cards.values():
+            card.render(self.game)
+
+
+GAME_STYLE = f"""
+QWidget#gamePanel {{ background:{BG_GRADIENT}; }}
+QLabel {{ color:#E6E8F0; background:transparent; }}
+QLabel#title {{ color:{GOLD}; font-size:20px; font-weight:900; font-style:italic; letter-spacing:3px; }}
+QLabel#chip {{ background:rgba(255,255,255,0.07); border:1px solid rgba(255,255,255,0.10); border-radius:13px;
+               padding:4px 12px; font-size:13px; font-weight:600; color:#C9CEDA; }}
+QLabel#hint {{ color:#C9CEDA; font-size:16px; font-weight:700; padding:2px; }}
+QFrame#drawer {{ background:rgba(0,0,0,0.25); border:1px solid rgba(255,255,255,0.10); border-radius:14px; }}
+QGroupBox {{ border:none; margin:0; padding:0; background:transparent; }}
+QLineEdit, QComboBox {{ background:rgba(255,255,255,0.08); color:white; border:1px solid rgba(255,255,255,0.18);
+                        border-radius:8px; padding:5px 8px; font-size:13px; }}
+QComboBox QAbstractItemView {{ background:#1E2340; color:white; selection-background-color:#3B4470; }}
+QCheckBox {{ color:#C9CEDA; font-size:13px; }}
+QPushButton {{ background:rgba(255,255,255,0.08); color:#E6E8F0; border:1px solid rgba(255,255,255,0.18);
+               border-radius:10px; padding:8px 14px; font-size:14px; font-weight:700; }}
+QPushButton:hover {{ background:rgba(255,255,255,0.16); }}
+QPushButton:checked {{ background:{GOLD}; color:#1B1B1B; border-color:{GOLD}; }}
+QPushButton:disabled {{ background:rgba(255,255,255,0.03); color:rgba(255,255,255,0.28); border-color:rgba(255,255,255,0.07); }}
+QPushButton#start, QPushButton#success, QPushButton#failure, QPushButton#stop {{
+    border:none; border-radius:20px; font-size:26px; font-weight:900; padding:14px 34px; min-height:44px; }}
+QPushButton#start {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FFE08A, stop:1 #F5A524); color:#2B1A00;
+    border-bottom:7px solid #A86B0C; min-width:300px; }}
+QPushButton#start:hover {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FFF0B8, stop:1 #FFB838); }}
+QPushButton#success {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #6EE7A0, stop:1 #16A34A); color:white;
+    border-bottom:7px solid #0E6B32; min-width:200px; }}
+QPushButton#success:hover {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #9AF0BE, stop:1 #22C55E); }}
+QPushButton#failure {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FCA5A5, stop:1 #DC2626); color:white;
+    border-bottom:7px solid #8B1A1A; min-width:200px; }}
+QPushButton#failure:hover {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #FECACA, stop:1 #EF4444); }}
+QPushButton#stop {{ background:qlineargradient(x1:0,y1:0,x2:0,y2:1, stop:0 #4B5170, stop:1 #2A2F4A); color:#FCA5A5;
+    border-bottom:7px solid #161A2E; font-size:20px; min-width:120px; }}
+QPushButton#start:pressed, QPushButton#success:pressed, QPushButton#failure:pressed, QPushButton#stop:pressed {{
+    border-bottom-width:2px; margin-top:5px; }}
+QPushButton#start:disabled, QPushButton#success:disabled, QPushButton#failure:disabled, QPushButton#stop:disabled {{
+    background:rgba(255,255,255,0.06); color:rgba(255,255,255,0.25); border-bottom:7px solid rgba(0,0,0,0.35); }}
+QLabel#keys {{ color:#6B7186; font-size:12px; }}
+QPlainTextEdit {{ background:rgba(0,0,0,0.28); color:#9AA1B5; border:1px solid rgba(255,255,255,0.08);
+                  border-radius:12px; padding:6px; font-size:12px; }}
+"""
 
 
 class GamePanel(QWidget):
@@ -661,46 +798,103 @@ class GamePanel(QWidget):
             self.game.photos = {p: None for p in self.game.players}
             self.game.photo_urls = {p: '' for p in self.game.players}
 
+        self.setObjectName('gamePanel')
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         root = QVBoxLayout(self)
-        head = QHBoxLayout()
+        root.setContentsMargins(18, 14, 18, 16)
+        root.setSpacing(12)
+
+        # --- 위쪽 바 : (창 버튼) 제목 · 연결 상태 · 음악 / 관중 화면 / 설정 ---
+        head = QHBoxLayout(); head.setSpacing(8)
+        self.head_left = QHBoxLayout(); self.head_left.setSpacing(8)     # GameWindow 가 🏠 / 👥 버튼을 넣는다
+        head.addLayout(self.head_left)
+        title = QLabel('YOONGBOT'); title.setObjectName('title')
+        head.addWidget(title); head.addSpacing(10)
         self.lbl_server, self.lbl_robot, self.lbl_conv = QLabel(), QLabel(), QLabel()
         for lab in (self.lbl_server,self.lbl_robot,self.lbl_conv):
-            head.addWidget(lab)
+            lab.setObjectName('chip'); head.addWidget(lab)
         head.addStretch(1)
         self.btn_sound = QPushButton('🔊 음악'); self.btn_sound.setCheckable(True)    # 눌림 = 음소거
         self.btn_sound.setEnabled(self.sound.available); self.btn_sound.toggled.connect(self.toggle_sound)
         head.addWidget(self.btn_sound)
-        spectator = QPushButton('관중 화면'); spectator.clicked.connect(self.open_spectator); head.addWidget(spectator)
+        spectator = QPushButton('📺 관중 화면'); spectator.clicked.connect(self.open_spectator); head.addWidget(spectator)
+        self.btn_settings = QPushButton('⚙ 설정'); self.btn_settings.setCheckable(True)
+        self.btn_settings.toggled.connect(self.show_settings); head.addWidget(self.btn_settings)
         root.addLayout(head)
+
+        # --- 설정 서랍 (평소에는 숨김) : 서버 / Arduino / HOME / 카메라 소스 ---
+        self.settings = QFrame(); self.settings.setObjectName('drawer')
+        drawer = QVBoxLayout(self.settings); drawer.setContentsMargins(14, 10, 14, 10); drawer.setSpacing(8)
+        self.settings_extra = QVBoxLayout(); drawer.addLayout(self.settings_extra)      # GameWindow 가 서버 IP 줄을 넣는다
         bar = QHBoxLayout()
         bar.addWidget(QLabel('Arduino 포트'))
         self.port = QLineEdit('COM4'); self.port.setMaximumWidth(100); bar.addWidget(self.port)
         self.btn_connect = QPushButton('Arduino 연결'); self.btn_connect.clicked.connect(self._connect_conveyor); bar.addWidget(self.btn_connect)
-        self.btn_zero = QPushButton('HOME 위치 지정 (ZERO)'); self.btn_zero.clicked.connect(self._zero); bar.addWidget(self.btn_zero)
-        bar.addStretch(1); root.addLayout(bar)
-        self.banner = TurnBanner(); root.addWidget(self.banner)
-        body = QHBoxLayout(); root.addLayout(body, 1)
-        self.camera = CameraPanel(); body.addWidget(self.camera, 3)
-        side = QVBoxLayout(); body.addLayout(side, 2)
-        self.board = ScoreBoard(self.game); side.addWidget(self.board)
-        self.lbl_status = QLabel(); self.lbl_status.setWordWrap(True); side.addWidget(self.lbl_status)
-        self.btn_start = QPushButton('게임 시작'); self.btn_start.clicked.connect(self.start_game); side.addWidget(self.btn_start)
-        row = QHBoxLayout()
-        self.btn_success = QPushButton('성공 SUCCESS'); self.btn_failure = QPushButton('실패 FAIL')
-        self.btn_success.setStyleSheet('background:#198754;color:white;font-weight:700;padding:14px;')
-        self.btn_failure.setStyleSheet('background:#c0392b;color:white;font-weight:700;padding:14px;')
+        self.btn_zero = QPushButton('📍 HOME 위치 지정 (ZERO)'); self.btn_zero.clicked.connect(self._zero); bar.addWidget(self.btn_zero)
+        bar.addStretch(1); drawer.addLayout(bar)
+        self.settings.hide(); root.addWidget(self.settings)
+
+        # --- 위쪽 HUD (격투 게임처럼) ---
+        self.hud = HudBar()
+        self.stage = StageOverlay()
+        root.addWidget(self.hud)
+        self.banner = TurnBanner()                  # 다른 코드 호환용 (화면에는 HUD 가 대신 보인다)
+        self.board = ScoreBoard(self.game)
+        for hidden in (self.banner, self.board):
+            hidden.setParent(self); hidden.hide()
+
+        # --- 가운데 무대 : 카메라 ---
+        self.camera = CameraPanel(); self.camera.setTitle('')
+        self.camera.controls.hide(); self.camera.lbl_status.hide()
+        self.camera.view.hud = self.stage
+        root.addWidget(self.camera, 1)
+
+        # --- 아래 : 아케이드 버튼 ---
+        bottom = QHBoxLayout(); bottom.setSpacing(16)
+        self.btn_reset = QPushButton('↺ 새 게임'); self.btn_reset.clicked.connect(self.reset_game)
+        bottom.addWidget(self.btn_reset)
+        bottom.addStretch(1)
+        self.btn_success = QPushButton('✓  성공  S'); self.btn_success.setObjectName('success')
+        self.btn_start = QPushButton('▶   게임 시작'); self.btn_start.setObjectName('start')
+        self.btn_stop = QPushButton('■  정지'); self.btn_stop.setObjectName('stop')
+        self.btn_failure = QPushButton('✕  실패  F'); self.btn_failure.setObjectName('failure')
+        self.btn_start.clicked.connect(self.start_game)
         self.btn_success.clicked.connect(lambda: self.submit_result(True))
         self.btn_failure.clicked.connect(lambda: self.submit_result(False))
-        row.addWidget(self.btn_success); row.addWidget(self.btn_failure); side.addLayout(row)
-        row = QHBoxLayout()
-        self.btn_stop = QPushButton('정지 (Esc)'); self.btn_stop.clicked.connect(lambda: self.stop_teleop('사용자 정지'))
-        self.btn_reset = QPushButton('새 게임'); self.btn_reset.clicked.connect(self.reset_game)
-        row.addWidget(self.btn_stop); row.addWidget(self.btn_reset); side.addLayout(row)
-        self.log_view = QPlainTextEdit(); self.log_view.setReadOnly(True); self.log_view.setMaximumBlockCount(500); side.addWidget(self.log_view, 1)
+        self.btn_stop.clicked.connect(lambda: self.stop_teleop('사용자 정지'))
+        for b in (self.btn_success, self.btn_start, self.btn_stop, self.btn_failure):
+            bottom.addWidget(b)
+        self.result_row = self.btn_success          # 진행 중에만 보이는 버튼 묶음 (refresh 에서 같이 켜고 끈다)
+        bottom.addStretch(1)
+        self.lbl_keys = QLabel('⏎ 시작 · S 성공 · F 실패 · Esc 정지'); self.lbl_keys.setObjectName('keys')
+        bottom.addWidget(self.lbl_keys)
+        root.addLayout(bottom)
+
+        # 기록 / 상태 글자는 ⚙ 설정 안에
+        self.lbl_status = QLabel(); self.lbl_status.setObjectName('hint'); self.lbl_status.setWordWrap(True)
+        drawer.addWidget(self.lbl_status)
+        self.log_view = QPlainTextEdit(); self.log_view.setReadOnly(True); self.log_view.setMaximumBlockCount(500)
+        self.log_view.setFixedHeight(130); drawer.addWidget(self.log_view)
+
+        self._last_phase = self.phase
+        self._last_history = 0
+        self._play_started = None
+        self.anim_timer = QTimer(self)              # 깜빡임 / 큰 글자 연출
+        self.anim_timer.setInterval(40)
+        self.anim_timer.timeout.connect(self._animate)
+        self.anim_timer.start()
+
+        # --- 단축키 : Esc 정지 / Enter 시작 / S 성공 / F 실패 ---
         esc = QShortcut(QKeySequence('Esc'), self); esc.setContext(Qt.ShortcutContext.WindowShortcut)
         esc.activated.connect(lambda: self.stop_teleop('Esc 정지'))
-        for btn in (self.btn_start,self.btn_success,self.btn_failure,self.btn_zero,self.btn_stop,self.btn_sound):
+        for keys, btn in ((('Return', 'Enter'), self.btn_start), (('S',), self.btn_success), (('F',), self.btn_failure)):
+            for k in keys:
+                sc = QShortcut(QKeySequence(k), self); sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                sc.activated.connect(lambda b=btn: b.isEnabled() and b.click())
+        for btn in (self.btn_start,self.btn_success,self.btn_failure,self.btn_zero,self.btn_stop,self.btn_sound,
+                    self.btn_reset,self.btn_settings,spectator):
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setStyleSheet(GAME_STYLE)
         self.camera.camera_state.connect(self._on_camera_state)
         self.conveyor.line_received.connect(self._on_conveyor_line)
         self.conveyor.link_changed.connect(self._on_conveyor_link)
@@ -953,6 +1147,10 @@ class GamePanel(QWidget):
         elif key[0] == 'play': self.sound.play(self.active_level or self.game.stage)
         else: self.sound.finish()
 
+    def show_settings(self, on):
+        self.settings.setVisible(on)
+        self.camera.controls.setVisible(on)
+
     def toggle_sound(self, muted):
         self.sound.set_muted(muted)
         self.btn_sound.setText('🔇 음악' if muted else '🔊 음악')
@@ -966,10 +1164,15 @@ class GamePanel(QWidget):
         status = self.status_line()[0]
         if self.phase == 'ready' and time.monotonic()<self.wave_after: status = '플레이어 교대 · 잠시 대기'
         self.banner.render_state(self.game,status)
-        self.lbl_server.setText('서버: '+('연결' if self.server_ok else '미연결'))
-        self.lbl_robot.setText('로봇: '+(self.robot_text if self.robot_ok else '미연결'))
+        self._update_hud()
+        def chip(ok, text, warn=False):
+            dot = '#4ADE80' if ok and not warn else '#FBBF24' if ok else '#F87171'
+            return f"<span style='color:{dot}'>●</span>&nbsp; {text}"
+        self.lbl_server.setText(chip(self.server_ok, '서버'))
+        self.lbl_robot.setText(chip(self.robot_ok, '로봇 ' + (self.robot_text if self.robot_ok else '미연결')))
         belt = 'RUNNING' if self.phase=='play' else 'RETURNING' if self.phase=='returning' else 'STOP 확인 중' if self.phase=='fault' else 'HOME / STOP' if self.home_known else 'HOME 미확인'
-        self.lbl_conv.setText('컨베이어: '+(belt if self.conveyor.ready else '미연결'))
+        self.lbl_conv.setText(chip(self.conveyor.ready, '컨베이어 ' + (belt if self.conveyor.ready else '미연결'),
+                                   warn=not self.home_known))
         self.lbl_status.setText(status + (f' · {self.teleop_block_reason()}' if self.phase=='idle' and self.teleop_block_reason() else ''))
         self.btn_connect.setText('Arduino 해제' if self.conveyor.opened else 'Arduino 연결')
         self.port.setEnabled(not self.conveyor.opened)
@@ -979,17 +1182,102 @@ class GamePanel(QWidget):
         self.btn_start.setEnabled(self.phase=='idle' and not self.teleop_block_reason())
         result_ok = self.phase=='play' and self.teleop.ready and self.game.pending is None
         self.btn_success.setEnabled(result_ok); self.btn_failure.setEnabled(result_ok)
+        waiting = self.phase in ('idle','fault','finished')
+        self.btn_start.setVisible(waiting)
+        for b in (self.btn_success, self.btn_stop, self.btn_failure):
+            b.setVisible(not waiting)
         self.btn_stop.setEnabled(self.conveyor.opened or self.robot_ok)
         self._sync_sound()
         self.update_overlay(); self.changed.emit()
         if self.spectator: self.spectator.banner.render_state(self.game,status)
 
     def update_overlay(self):
-        text = '' if self.game.finished else f'{self.game.names[self.game.player]} · LEVEL {self.game.stage} · {self.status_line()[1]}'
         views = [self.camera.view] + ([self.spectator.video] if self.spectator else [])
         for v in views:
-            v.overlay = text; v.overlay_y = 0.15 if isinstance(self.camera.worker, GestureWorker) else 0
+            v.overlay = ''                          # 플레이어 / 단계는 위쪽 HUD 와 무대 연출이 보여 준다
+            v.hud = self.stage
             v.update()
+
+    # ---------- HUD ----------
+    def _hud_state(self):
+        g, now = self.game, time.monotonic()
+        players = []
+        for p in g.players:
+            current, winner = p == g.player and not g.finished, p == g.winner
+            level = g.level(p)
+            cap = ('🏆 WINNER' if winner else f'▶ 지금 차례 · LEVEL {level}' if current
+                   else f'다음 LEVEL {level} · {LEVEL_SPEED[level - 1]} STEP/s')
+            players.append(dict(id=p, name=g.names[p], photo=getattr(g, 'photos', {}).get(p),
+                                color=PLAYER_COLOR.get(p, '#888'), light=PLAYER_LIGHT.get(p, '#ccc'),
+                                accent=HUD_GOLD if winner else PLAYER_LIGHT.get(p, '#ccc'),
+                                current=current, winner=winner, level=level, total=g.total(p),
+                                stages=g.stages, scores=list(g.scores[p]), caption=cap))
+        active = self.phase in ('starting_robot','starting_belt','play','stopping_robot','returning')
+        if active and self._play_started:
+            sec = int(now - self._play_started)
+            center = f'LV{self.active_level or g.stage}  ·  {sec // 60:02d}:{sec % 60:02d}'
+        elif g.finished:
+            center = 'GAME SET'
+        else:
+            center = f'ROUND {len(g.history) + 1}  ·  LV{g.stage}'
+        accent = HUD_GOLD if g.finished else PLAYER_LIGHT.get(g.player, HUD_GOLD)
+        return dict(players=players, center=center, accent=accent)
+
+    def _update_hud(self):
+        g, now = self.game, time.monotonic()
+        # 단계가 바뀔 때 큰 글자 연출
+        if self.phase != self._last_phase:
+            if self.phase == 'starting_robot':
+                self.stage.toast('READY?', PLAYER_LIGHT.get(g.player, HUD_GOLD), f'{g.names[g.player]} · LEVEL {self.active_level}')
+            elif self.phase == 'play':
+                self._play_started = now
+                self.stage.toast('GO!', '#4ADE80')
+            elif self.phase == 'fault' and self._last_phase not in ('idle', 'finished'):
+                self.stage.toast('STOP', '#F87171')
+            if self.phase not in ('starting_robot','starting_belt','play','stopping_robot','returning'):
+                self._play_started = None if self.phase != 'finished' else self._play_started
+            self._last_phase = self.phase
+        if len(g.history) > self._last_history:
+            _turn, p, level, ok = g.history[-1]
+            if g.finished and g.winner:
+                self.stage.toast('WINNER!', HUD_GOLD, f'🏆 {g.names[g.winner]}')
+            else:
+                self.stage.toast('SUCCESS!' if ok else 'FAIL', '#4ADE80' if ok else '#F87171', f'{g.names[p]} · LEVEL {level}')
+        self._last_history = len(g.history)
+        # 무대 안내 문구
+        cur = g.names[g.player]
+        block = self.teleop_block_reason()
+        msg, sub = {
+            'idle': ('게임 시작 대기', block or '⏎ Enter 또는 ▶ 게임 시작'),
+            'ready': ('✋ 손을 흔들어 시작!', f'{cur} · LEVEL {g.stage}'),
+            'starting_robot': ('로봇 출발 준비…', '잠시만 기다려 주세요'),
+            'starting_belt': ('컨베이어 출발!', ''),
+            'play': ('', ''),
+            'stopping_robot': ('판정 완료 · 로봇 정지', ''),
+            'returning': ('HOME 복귀 중…', '다음 차례를 준비해 주세요'),
+            'fault': ('일시 정지', '⚙ 설정에서 HOME(ZERO)을 다시 지정해 주세요'),
+            'finished': (f'🏆 {g.names[g.winner]} 승리!' if g.winner else '게임 종료', '↺ 새 게임으로 다시 시작'),
+        }.get(self.phase, ('', ''))
+        if self.phase == 'ready' and now < self.wave_after:
+            msg, sub = '플레이어 교대', f'다음 차례 : {cur}'
+        self.stage.message, self.stage.sub = msg, sub
+        self.stage.color = HUD_GOLD if g.finished else PLAYER_LIGHT.get(g.player, HUD_GOLD)
+        state = self._hud_state()
+        self.hud.set_state(state)
+        if self.spectator:
+            self.spectator.hud.set_state(state)
+
+    def _animate(self):
+        views = [self.camera.view] + ([self.spectator.video] if self.spectator else [])
+        if self.stage.animating or self.phase in ('starting_robot','starting_belt','play','stopping_robot','returning'):
+            if self.phase == 'ready' and time.monotonic() < self.wave_after + 0.2:
+                self._update_hud()              # 교대 시간이 끝나면 안내를 바꾼다
+            for v in views:
+                v.update()
+        hud_state = self._hud_state()
+        self.hud.set_state(hud_state)           # 게이지 깜빡임 / 타이머
+        if self.spectator:
+            self.spectator.hud.set_state(hud_state)
 
     def open_spectator(self):
         if self.spectator is None:
@@ -1030,24 +1318,21 @@ class SpectatorWindow(QWidget):
         super().__init__(parent)
         self.setWindowTitle("공 넣기 게임 - 관중 화면")
         self.resize(1500, 820)
-        self.setStyleSheet("background:#f4f5f7;")
+        self.setObjectName("spectator")
+        self.setStyleSheet(f"QWidget#spectator {{ background:{BG_GRADIENT}; }}")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(28, 24, 28, 24)
         lay.setSpacing(20)
         self.game = game
         self.on_escape = None                       # Esc 를 눌렀을 때 조종 정지 (GamePanel 이 지정)
-        self.banner = TurnBanner(scale=1.5)
-        lay.addWidget(self.banner)
-        body = QHBoxLayout()
-        body.setSpacing(20)
-        lay.addLayout(body, 1)
+        self.hud = HudBar(scale=1.35)
+        lay.addWidget(self.hud)
         self.video = VideoView()                    # 손 모션 플레이어 (게임 패널의 카메라 영상을 그대로 받음)
-        body.addWidget(self.video, 3)
-        right = QVBoxLayout()
+        lay.addWidget(self.video, 1)
+        self.banner = TurnBanner(scale=1.5)         # 다른 코드 호환용 (숨김)
         self.board = ScoreBoard(game, scale=1.25)
-        right.addWidget(self.board)
-        right.addStretch(1)
-        body.addLayout(right, 2)
+        for hidden in (self.banner, self.board):
+            hidden.setParent(self); hidden.hide()
 
     def refresh(self):
         self.board.refresh()
@@ -1078,16 +1363,17 @@ class GameWindow(QMainWindow):
         central = QWidget()
         self.game_page = central
         lay = QVBoxLayout(central)
-        lay.setContentsMargins(8, 8, 8, 8)
-        bar = QHBoxLayout()
-        self.btn_home = QPushButton("🏠 처음 화면")
-        self.btn_lobby = QPushButton("👥 플레이어 입장")
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.btn_home = QPushButton("🏠")
+        self.btn_home.setToolTip("처음 화면")
+        self.btn_lobby = QPushButton("👥 입장")
+        self.btn_lobby.setToolTip("플레이어 입장 (사진 / 이름)")
         self.btn_home.clicked.connect(self.show_title)
         self.btn_lobby.clicked.connect(self.show_lobby)
-        for b in (self.btn_home, self.btn_lobby):
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            bar.addWidget(b)
-        bar.addSpacing(16)
+        for btn in (self.btn_home, self.btn_lobby):
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.panel.head_left.addWidget(btn)
+        bar = QHBoxLayout()                                 # 서버 연결은 ⚙ 설정 서랍 안에
         bar.addWidget(QLabel("서버 IP"))
         self.ip = QLineEdit(DEFAULT_SERVER_IP)
         self.ip.setFixedWidth(160)
@@ -1100,10 +1386,8 @@ class GameWindow(QMainWindow):
         bar.addWidget(self.btn_conn)
         bar.addWidget(self.btn_disc)
         bar.addStretch(1)
-        lay.addLayout(bar)
+        self.panel.settings_extra.addLayout(bar)
         lay.addWidget(self.panel, 1)
-        central.setStyleSheet("QLineEdit { background:white; border:1px solid #bfc4cb; border-radius:4px;"
-                              " padding:5px; font-size:13px; }")
 
         # --- 화면 넘기기 : 시작 -> 입장 -> 게임 -> 결과 ---
         self.title = TitleScreen()
