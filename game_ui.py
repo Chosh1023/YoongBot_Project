@@ -725,6 +725,7 @@ class ScoreBoard(QWidget):
 
 GAME_STYLE = f"""
 QWidget#gamePanel {{ background:{BG_GRADIENT}; }}
+QDialog {{ background:#1E2340; }}
 QLabel {{ color:#E6E8F0; background:transparent; }}
 QLabel#title {{ color:{GOLD}; font-size:20px; font-weight:900; font-style:italic; letter-spacing:3px; }}
 QLabel#chip {{ background:rgba(255,255,255,0.07); border:1px solid rgba(255,255,255,0.10); border-radius:13px;
@@ -889,7 +890,7 @@ class GamePanel(QWidget):
         esc.activated.connect(lambda: self.stop_teleop('Esc 정지'))
         for keys, btn in ((('Return', 'Enter'), self.btn_start), (('S',), self.btn_success), (('F',), self.btn_failure)):
             for k in keys:
-                sc = QShortcut(QKeySequence(k), self); sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                sc = QShortcut(QKeySequence(k), self); sc.setContext(Qt.ShortcutContext.WindowShortcut)
                 sc.activated.connect(lambda b=btn: b.isEnabled() and b.click())
         for btn in (self.btn_start,self.btn_success,self.btn_failure,self.btn_zero,self.btn_stop,self.btn_sound,
                     self.btn_reset,self.btn_settings,spectator):
@@ -1418,6 +1419,7 @@ class GameWindow(QMainWindow):
         # 시작 / 입장 화면에서는 손 흔들기로도 넘어간다
         self._waving = False
         self._wave_block_until = 0.0
+        self._asking = False                    # 점수 삭제 확인 창이 떠 있는 중
         self.wave_timer = QTimer(self)
         self.wave_timer.setInterval(100)
         self.wave_timer.timeout.connect(self._poll_wave)
@@ -1445,8 +1447,13 @@ class GameWindow(QMainWindow):
         self.update_conn()
 
     def show_lobby(self):
+        if self._asking:                    # 확인 창이 떠 있는 동안 다시 흔든 손은 무시
+            return
         self._stop_if_running("플레이어 입장 화면으로 이동해 정지")
         g = self.panel.game
+        if g.history and not g.finished and not self._confirm_discard():
+            self.show_game()                # 취소하면 점수를 둔 채 게임 화면으로
+            return
         new_people = self.stack.currentWidget() is self.result      # 결과 화면의 '새 플레이어'
         self._fresh_game()
         self.lobby.reset({p: f"플레이어 {p}" for p in g.players} if new_people else g.names)
@@ -1459,6 +1466,17 @@ class GameWindow(QMainWindow):
         self._go(self.game_page)
         if self.panel.phase in ("idle", "fault", "ready"):
             self.panel.sound.stop()                         # 대기 화면 음악 끄기 (턴이 시작되면 게임 음악)
+
+    def _confirm_discard(self):
+        """진행 중인 경기의 점수를 지워도 되는지 묻는다 (기본값은 '아니오')"""
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        self._asking = True
+        try:
+            return QMessageBox.question(self.panel, "플레이어 입장",
+                                        "진행 중인 경기가 있습니다. 점수를 지우고 새로 입장할까요?",
+                                        yes | no, no) == yes
+        finally:
+            self._asking = False
 
     def _fresh_game(self):
         """점수가 남아 있을 때만 초기화 (처음 상태면 그대로 둔다)"""

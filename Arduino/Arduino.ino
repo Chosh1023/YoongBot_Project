@@ -1,6 +1,7 @@
 #include <AccelStepper.h>
 #include <string.h>
 
+// 핀 번호 : Nano 는 D2 / D5 / D8, ESP32-S3 는 GPIO2 / GPIO5 / GPIO8 (같은 번호에 옮겨 꽂는다)
 #define DIR_PIN 2
 #define STEP_PIN 5
 #define ENA_PIN 8
@@ -89,6 +90,9 @@ void handle(const char *cmd) {
 }
 void setup() {
   Serial.begin(115200);
+#if defined(ARDUINO_ARCH_ESP32) && ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(1);   // USB 직결 : PC 가 읽지 않아도 모터 펄스가 밀리지 않게
+#endif
   pinMode(ENA_PIN, OUTPUT);
   digitalWrite(ENA_PIN, LOW); // Same as existing known configuration.
   stepper.setMaxSpeed(SPEEDS[0]);
