@@ -241,14 +241,16 @@ class StageOverlay:
         self.toast_sub = ""
         self.toast_color = GOLD
         self.toast_at = 0.0
+        self.toast_len = self.TOAST_S
 
-    def toast(self, text, color=GOLD, sub=""):
+    def toast(self, text, color=GOLD, sub="", duration=None):
         self.toast_text, self.toast_sub, self.toast_color = text, sub, color
+        self.toast_len = duration or self.TOAST_S
         self.toast_at = time.monotonic()
 
     @property
     def animating(self):
-        return bool(self.message) or time.monotonic() - self.toast_at < self.TOAST_S + 0.1
+        return bool(self.message) or time.monotonic() - self.toast_at < self.toast_len + 0.1
 
     def paint(self, p, video, full):
         t = time.monotonic()
@@ -289,10 +291,10 @@ class StageOverlay:
 
         # 큰 글자 연출 (커지면서 나타났다 사라짐)
         age = t - self.toast_at
-        if self.toast_text and age < self.TOAST_S:
+        if self.toast_text and age < self.toast_len:
             k = min(age / 0.18, 1.0)
             scale = 1.6 - 0.6 * (1 - (1 - k) ** 3)               # 1.6 -> 1.0 으로 '쾅'
-            fade = 1.0 if age < self.TOAST_S - 0.35 else max(0.0, (self.TOAST_S - age) / 0.35)
+            fade = 1.0 if age < self.toast_len - 0.35 else max(0.0, (self.toast_len - age) / 0.35)
             p.fillRect(area, _alpha(self.toast_color, 0.16 * fade))
             p.save()
             p.translate(area.center())

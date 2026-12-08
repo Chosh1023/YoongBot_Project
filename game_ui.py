@@ -38,6 +38,8 @@ STAGES = 3
 # 라운드(단계)별 설정. 컨베이어 속도에 맞춰 조절한다
 STAGE_ROBOT_RATE = (0.7, 0.85, 1.0)     # 로봇 조종 속도 비율 0.1~1.0 (최고 속도는 dart_studio.py 가 정한다)
 HANDOVER_S = 3.0                        # 교대 직후 이 시간 동안은 손 흔들기를 받지 않는다
+PLAY_TIME_S = 100                       # 한 차례 제한 시간(초). 지나면 TIME OVER 로 실패 처리
+COUNTDOWN_WARN_S = 10                   # 남은 시간이 이만큼이면 화면에 큰 숫자 + 삑 소리
 ADMIN_PIN = ""              # 비워 두면 비밀번호 없이 관리자 모드. 예: "1234"
 # 로봇 담당자와 정한 서버 명령 (server.py on_ui 가 아는 명령이어야 한다).
 #   지금 server.py 가 받는 명령 : START,1  START,2  START,5A  START,5B
@@ -878,6 +880,9 @@ class GamePanel(QWidget):
 
         self._last_phase = self.phase
         self._last_history = 0
+        self.play_end = 0.0                         # 이번 차례가 끝나는 시각 (monotonic)
+        self._time_over = False
+        self._last_beep = None
         self._play_started = None
         self.anim_timer = QTimer(self)              # 깜빡임 / 큰 글자 연출
         self.anim_timer.setInterval(40)
@@ -947,6 +952,9 @@ class GamePanel(QWidget):
         elif line == 'CONVEYOR START' and self.phase == 'starting_belt':
             self.phase = 'play'
             self.deadline = 0
+            self.play_end = time.monotonic() + PLAY_TIME_S
+            self._time_over = False
+            self._last_beep = None
         elif line == 'HOME_DONE' and self.phase == 'returning':
             self.home_known = True
             if not self.game.home_done():
@@ -1037,8 +1045,33 @@ class GamePanel(QWidget):
         self.teleop_timer.start()
         self.refresh()
 
+    def time_left(self):
+        """이번 차례 남은 시간(초). 플레이 중이 아니면 None"""
+        if self.phase != 'play' or not self.play_end:
+            return None
+        return max(0.0, self.play_end - time.monotonic())
+
+    def _time_up(self):
+        g = self.game
+        self._time_over = True
+        self.log(f'{g.names[g.player]} LEVEL {self.active_level}: 시간 초과 ({PLAY_TIME_S}초)')
+        self.stage.toast('TIME OVER', '#F87171', f'{g.names[g.player]} · LEVEL {self.active_level}', duration=2.6)
+        self.sound.sfx('timeover')
+        self.submit_result(False)
+        if self.phase == 'play':                    # 판정을 받을 수 없는 상태면 안전하게 정지
+            self.stop_teleop('시간 초과')
+
     def _flow_tick(self):
         now = time.monotonic()
+        left = self.time_left()
+        if left is not None:
+            if left <= 0:
+                self._time_up(); return
+            sec = int(left) + 1
+            if sec <= COUNTDOWN_WARN_S and sec != self._last_beep:
+                self._last_beep = sec
+                self.sound.sfx('beep_high' if sec <= 3 else 'beep')
+                self.stage.toast(str(sec), '#F87171' if sec <= 3 else HUD_GOLD, '서둘러요!', duration=0.95)
         if self.zero_pending and now > self.deadline:
             self.stop_teleop('ZERO 응답 시간 초과'); return
         if self.phase in ('starting_robot','starting_belt','stopping_robot','returning') and now > self.deadline:
@@ -1213,7 +1246,13 @@ class GamePanel(QWidget):
                                 current=current, winner=winner, level=level, total=g.total(p),
                                 stages=g.stages, scores=list(g.scores[p]), caption=cap))
         active = self.phase in ('starting_robot','starting_belt','play','stopping_robot','returning')
-        if active and self._play_started:
+        left = self.time_left()
+        if left is not None:
+            sec = int(left + 0.999)
+            center = f'LV{self.active_level or g.stage}  ·  {sec // 60:02d}:{sec % 60:02d}'
+        elif active and self._time_over:
+            center = 'TIME OVER'
+        elif active and self._play_started:
             sec = int(now - self._play_started)
             center = f'LV{self.active_level or g.stage}  ·  {sec // 60:02d}:{sec % 60:02d}'
         elif g.finished:
@@ -1242,7 +1281,8 @@ class GamePanel(QWidget):
             if g.finished and g.winner:
                 self.stage.toast('WINNER!', HUD_GOLD, f'🏆 {g.names[g.winner]}')
             else:
-                self.stage.toast('SUCCESS!' if ok else 'FAIL', '#4ADE80' if ok else '#F87171', f'{g.names[p]} · LEVEL {level}')
+                why = ' · 시간 초과' if (not ok and self._time_over) else ''
+                self.stage.toast('SUCCESS!' if ok else 'FAIL', '#4ADE80' if ok else '#F87171', f'{g.names[p]} · LEVEL {level}{why}')
         self._last_history = len(g.history)
         # 무대 안내 문구
         cur = g.names[g.player]
@@ -1260,6 +1300,8 @@ class GamePanel(QWidget):
         }.get(self.phase, ('', ''))
         if self.phase == 'ready' and now < self.wave_after:
             msg, sub = '플레이어 교대', f'다음 차례 : {cur}'
+        if self.phase in ('stopping_robot', 'returning') and self._time_over:
+            sub = '⏰ TIME OVER · ' + (sub or '판정: 실패')
         self.stage.message, self.stage.sub = msg, sub
         self.stage.color = HUD_GOLD if g.finished else PLAYER_LIGHT.get(g.player, HUD_GOLD)
         state = self._hud_state()
