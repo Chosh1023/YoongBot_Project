@@ -8,6 +8,7 @@
   finish.wav        게임이 끝났을 때 팡파르
   bgm_lobby.wav     시작 / 입장 화면의 밝은 음악
   beep / beep_high / shutter / join   사진 촬영 카운트다운, 찰칵, 입장 효과음
+  timeover.wav      제한 시간이 끝났을 때 부저
 
 직접 고른 음악을 쓰려면 CUSTOM_BGM 에 WAV 파일 경로를 넣는다.
 """
@@ -158,6 +159,15 @@ def make_beep(high=False):
     return _tone(1320 if high else 880, 0.25, "sine", decay=10)
 
 
+def make_timeover():
+    """시간 초과 '빠-밤' 부저 (낮아지는 두 음)"""
+    buf = np.zeros(int(1.2 * RATE))
+    for i, (note, dur) in enumerate(((52, 0.28), (47, 0.8))):
+        tone = _tone(_freq(note), dur, "square", decay=2.5) + 0.6 * _tone(_freq(note - 12), dur, "saw", decay=2.5)
+        _add(buf, tone, int(i * 0.32 * RATE), 0.5, wrap=False)
+    return buf
+
+
 def make_shutter():
     """카메라 셔터 '찰칵'"""
     click = np.concatenate([_hat(0.04, seed=7), np.zeros(int(0.06 * RATE)), _hat(0.07, seed=8)])
@@ -187,7 +197,8 @@ def ensure_sounds():
     makers = {f"bgm_stage{i + 1}": (lambda bpm=bpm, i=i: make_bgm(bpm, intense=i))
               for i, bpm in enumerate(STAGE_BPM)}
     makers.update(start=make_start, finish=make_finish, bgm_lobby=make_lobby,
-                  beep=make_beep, beep_high=lambda: make_beep(True), shutter=make_shutter, join=make_join)
+                  beep=make_beep, beep_high=lambda: make_beep(True), shutter=make_shutter, join=make_join,
+                  timeover=make_timeover)
     stamp = SOUND_DIR / f".v{SYNTH_VERSION}"
     paths = {}
     for name, maker in makers.items():
@@ -274,7 +285,7 @@ class GameSound(QObject):
             fx.play()
 
     def sfx(self, name):
-        """효과음 한 번 : beep / beep_high / shutter / join / start / finish"""
+        """효과음 한 번 : beep / beep_high / shutter / join / start / finish / timeover"""
         fx = self.effects.get(name)
         if fx is not None:
             fx.play()
