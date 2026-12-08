@@ -125,7 +125,7 @@
 
 ## 데모
 
-[![데모 영상 보기](docs/slides/12_demo.png)](https://github.com/Chosh1023/YoongBot_Project/raw/refs/heads/main/docs/demo.mp4)
+[![데모 영상 보기](docs/slides/12_demo.png)](https://drive.google.com/file/d/1x9yc7iWOYZsecTY3X73fh1jiLcF-yn8F/view?usp=sharing)
 
 ▶ 이미지를 누르면 데모 영상을 볼 수 있습니다.
 
